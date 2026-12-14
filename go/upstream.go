@@ -188,8 +188,23 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 		site = siteSpec{Name: "WorkBuddy"}
 	}
 	code, message, requestID := reply.refusal()
-	if code == "11128" {
-		return pluginabi.NewError("forbidden", refusalMessage(site.Name, code, status, requestID, message), http.StatusForbidden)
+	switch code {
+	case "11128":
+		// A channel refusal does not invalidate the request for other providers.
+		// Only a known payload error justifies stopping the whole request.
+		if !strings.Contains(strings.ToLower(message), "first message is not system prompt") {
+			return pluginabi.NewError("forbidden", refusalMessage(site.Name, code, status, requestID, message), http.StatusForbidden)
+		}
+		fallthrough
+	case "11133", "11159":
+		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, refusalMessage(site.Name, code, status, requestID, message), http.StatusBadRequest)
+	case "11140":
+		failure := pluginabi.NewError("restricted", refusalMessage(site.Name, code, status, requestID, message), http.StatusForbidden)
+		failure.CredentialScoped = true
+		return failure
+	case "11166":
+		denyModel(c, r.model, "")
+		return pluginabi.NewError("unknown_model", refusalMessage(site.Name, code, status, requestID, message), http.StatusBadRequest)
 	}
 	if message == "" {
 		if status >= 200 && status < 300 {

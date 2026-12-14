@@ -325,6 +325,8 @@ func TestRefreshPreservesManagementFields(t *testing.T) {
 		"headers":         map[string]any{"X-Test": "1"},
 		"excluded_models": []any{"m1"},
 		"model_aliases":   []any{map[string]any{"name": "m", "alias": "a"}},
+
+		"request_scoped_errors": []any{map[string]any{"status": 403, "match": []any{"(11128"}, "action": "continue"}},
 	}
 	resp, err := refreshCredential(pluginapi.AuthRefreshRequest{AuthID: "workbuddy-x.json", StorageJSON: testCredential(siteWorkBuddyAI), Metadata: metadata}, sender)
 	if err != nil {
@@ -560,6 +562,40 @@ func TestExecuteMapsRefusals(t *testing.T) {
 	}
 	if !strings.Contains(perr.Message, "reset at") {
 		t.Fatalf("message = %q", perr.Message)
+	}
+}
+
+func TestChannelRefusalLeavesCredentialSelectionToCPA(t *testing.T) {
+	resetPluginState()
+	chats := 0
+	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, modelsPath) {
+			return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`), nil
+		}
+		chats++
+		if chats == 1 {
+			return jsonReply(400, `{"code":11128,"msg":"channel refused"}`), nil
+		}
+		return jsonReply(200, `data: {"choices":[{"delta":{"content":"ok"}}]}`), nil
+	}}
+	req := pluginapi.ExecutorRequest{
+		AuthID: "first", StorageJSON: testCredential(siteWorkBuddy), Model: "glm-5.3",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		Metadata: map[string]any{"request_id": "same-request"},
+	}
+	_, err := execute(req, sender)
+	var detail *pluginabi.Error
+	if !errors.As(err, &detail) || detail.Code != "forbidden" || detail.HTTPStatus != 403 || detail.CredentialScoped || detail.Retryable || chats != 1 {
+		t.Fatalf("first dispatch: calls=%d, err=%v", chats, err)
+	}
+	// Only a new host dispatch may try another credential, even with the same lifecycle ID.
+	c := testAccount(t)
+	c.UID = "other"
+	req.AuthID = "second"
+	req.StorageJSON = mustJSON(t, c)
+	out, err := execute(req, sender)
+	if err != nil || chats != 2 || !strings.Contains(string(out.Payload), `"content":"ok"`) {
+		t.Fatalf("second host dispatch: calls=%d, err=%v", chats, err)
 	}
 }
 
@@ -819,7 +855,7 @@ func TestExecuteStreamRejectsARefusalInsideAnOKStream(t *testing.T) {
 		t.Fatal("stream pump did not finish")
 	}
 	var perr *pluginabi.Error
-	if !errors.As(err, &perr) || perr.HTTPStatus != http.StatusForbidden {
+	if !errors.As(err, &perr) || perr.HTTPStatus != http.StatusForbidden || perr.Code != "forbidden" {
 		t.Fatalf("err = %#v", err)
 	}
 }
@@ -1010,6 +1046,31 @@ func TestARefusalOutlivesTheProcess(t *testing.T) {
 	denialMu.Unlock()
 	if modelDenied(one, "gpt-6-luna") {
 		t.Fatal("a lapsed refusal was read back")
+	}
+}
+
+func TestOfflineModelCannotReturnViaFallback(t *testing.T) {
+	resetPluginState()
+	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, modelsPath) {
+			return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3","auto"]}],"models":[{"id":"glm-5.3"},{"id":"auto"}]}}`), nil
+		}
+		return jsonReply(400, `{"code":11166,"msg":"model is offline"}`), nil
+	}}
+	req := pluginapi.ExecutorRequest{StorageJSON: testCredential(siteWorkBuddy), Model: "glm-5.3", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}
+	for i := 0; i < 2; i++ {
+		_, err := execute(req, sender)
+		var detail *pluginabi.Error
+		if !errors.As(err, &detail) || detail.Code != "unknown_model" {
+			t.Errorf("attempt %d: %v", i, err)
+		}
+	}
+	if sender.count() != 2 {
+		t.Fatalf("want one config read and one chat, got %d", sender.count())
+	}
+	out, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: req.StorageJSON}, sender)
+	if err != nil || len(out.Models) != 1 || out.Models[0].ID != "auto" {
+		t.Fatalf("offline model still advertised: %v %v", out, err)
 	}
 }
 
