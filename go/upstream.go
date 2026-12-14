@@ -25,7 +25,9 @@ type upstreamResponse struct {
 // after the first content event. Read it alongside usage in a single pass.
 type chunkMetadata struct {
 	chatEnvelope
-	Error *struct {
+	Type    string          `json:"type"`
+	Choices json.RawMessage `json:"choices"`
+	Error   *struct {
 		chatEnvelope
 		InternalCode json.RawMessage `json:"internal_code"`
 		Type         string          `json:"type"`
@@ -47,7 +49,7 @@ func (c chunkMetadata) refusal() (code, message, requestID string) {
 		// A wrapper can carry an HTTP status or a generic error name. Prefer
 		// WorkBuddy's five-digit codes, including those inside error.code.
 		code = ""
-		for _, candidate := range []string{(apiEnvelope{Code: e.InternalCode}).code(), e.Data.code(), c.code(), e.code(), e.Type} {
+		for _, candidate := range []string{(apiEnvelope{Code: e.InternalCode}).code(), e.Data.code(), e.code(), e.Type, c.code()} {
 			if candidate == "" || candidate == "0" {
 				continue
 			}
@@ -59,7 +61,7 @@ func (c chunkMetadata) refusal() (code, message, requestID string) {
 				code = candidate
 			}
 		}
-		message = firstNonEmpty(message, e.message(), e.Data.message())
+		message = firstNonEmpty(e.message(), e.Data.message(), message)
 		requestID = firstNonEmpty(requestID, e.RequestID, e.TraceID, e.Data.RequestID, e.Data.TraceID)
 	}
 	return code, message, requestID
@@ -233,12 +235,20 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 	}
 	// A business code can override a successful HTTP stream status.
 	effective := status
-	switch code {
-	case "11153", "11158":
+	normalizedCode := strings.ToLower(strings.TrimSpace(code))
+	switch normalizedCode {
+	case "11153", "11158", "permission_error":
 		effective = http.StatusForbidden
-	case "14018":
+	case "14018", "rate_limit_error":
 		effective = http.StatusTooManyRequests
-	case "10085":
+	case "10085", "invalid_request_error":
+		effective = http.StatusBadRequest
+	case "authentication_error":
+		effective = http.StatusUnauthorized
+	case "overloaded_error":
+		effective = http.StatusServiceUnavailable
+	}
+	if effective >= 200 && effective < 300 && strings.Contains(strings.ToLower(message), "prompt is too long") {
 		effective = http.StatusBadRequest
 	}
 	if effective == 0 {
@@ -258,6 +268,10 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 		err := pluginabi.NewError("rate_limited", site.Name+" is limiting this model: "+message, effective)
 		err.RetryAfterSeconds = retryHint(r.headers, message, time.Now())
 		return err
+	case effective == http.StatusServiceUnavailable && normalizedCode == "overloaded_error":
+		err := pluginabi.NewError("upstream_error", site.Name+" upstream failed: "+message, http.StatusServiceUnavailable)
+		err.RetryAfterSeconds = retryHint(r.headers, message, time.Now())
+		return err
 	case effective >= 500:
 		return pluginabi.NewError("upstream_error", site.Name+" upstream failed: "+message, http.StatusBadGateway)
 	case effective == http.StatusNotFound:
@@ -265,6 +279,9 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 	case effective >= 300 && effective < 500:
 		if strings.Contains(strings.ToLower(message), "prompt is too long") {
 			message = "the prompt is longer than this model takes: " + message
+		}
+		if normalizedCode == "invalid_request_error" {
+			return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, site.Name+": "+message, effective)
 		}
 		return pluginabi.NewError("invalid_request", site.Name+": "+message, effective)
 	default:

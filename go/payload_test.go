@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -199,20 +202,103 @@ func TestUserTextsReadsTextParts(t *testing.T) {
 }
 
 func TestToolChoiceAndCallOnlyTurns(t *testing.T) {
+	namedChoice := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
 	for _, tc := range []struct {
-		model, choice string
-		want, content any
+		name      string
+		model     string
+		choice    string
+		messages  string
+		want      any
+		wantTools bool
+		content   any
 	}{
-		{"kimi-k3.1-pro", `{"type":"function","function":{"name":"lookup"}}`, "lookup", " "},
-		{"glm-5.3", `{"type":"required"}`, "required", nil},
-		{"glm-5.3", `"none"`, nil, nil},
+		{
+			name:      "named function preserved and kimi tool-only gets space",
+			model:     "kimi-k3.1-pro",
+			choice:    `{"type":"function","function":{"name":"lookup"}}`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      namedChoice,
+			wantTools: true,
+			content:   " ",
+		},
+		{
+			name:      "named function preserved for non-kimi model",
+			model:     "gpt-5.5",
+			choice:    `{"type":"function","function":{"name":"lookup"}}`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      namedChoice,
+			wantTools: true,
+			content:   nil,
+		},
+		{
+			name:      "object auto normalized to string",
+			model:     "glm-5.3",
+			choice:    `{"type":"auto"}`,
+			messages:  `[{"role":"user","content":"hi"}]`,
+			want:      "auto",
+			wantTools: true,
+			content:   "hi",
+		},
+		{
+			name:      "object required normalized to string",
+			model:     "glm-5.3",
+			choice:    `{"type":"required"}`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      "required",
+			wantTools: true,
+			content:   nil,
+		},
+		{
+			name:      "none without tool history removes tools and functions",
+			model:     "glm-5.3",
+			choice:    `"none"`,
+			messages:  `[{"role":"user","content":"summarize"}]`,
+			want:      nil,
+			wantTools: false,
+			content:   "summarize",
+		},
+		{
+			name:      "object none without tool history removes tools and functions",
+			model:     "glm-5.3",
+			choice:    `{"type":"none"}`,
+			messages:  `[{"role":"user","content":"summarize"}]`,
+			want:      nil,
+			wantTools: false,
+			content:   "summarize",
+		},
+		{
+			name:      "string none with assistant tool_calls preserves tools",
+			model:     "glm-5.3",
+			choice:    `"none"`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      "none",
+			wantTools: true,
+			content:   nil,
+		},
+		{
+			name:      "object none with tool role message normalizes to string and preserves tools",
+			model:     "glm-5.3",
+			choice:    `{"type":"none"}`,
+			messages:  `[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"call_1","content":"done"}]`,
+			want:      "none",
+			wantTools: true,
+			content:   "hi",
+		},
 	} {
-		chat := chatOf(t, `{"tool_choice":`+tc.choice+`,"tools":[{"type":"function","function":{"name":"lookup"}}],"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`)
-		normalizeChat(chat, workbuddyModel{Key: tc.model})
-		msg := chat["messages"].([]any)[1].(map[string]any)
-		if chat["tool_choice"] != tc.want || msg["content"] != tc.content || (chat["tools"] == nil) != (tc.want == nil) {
-			t.Errorf("%s: %+v", tc.model, chat)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			chat := chatOf(t, `{"tool_choice":`+tc.choice+`,"tools":[{"type":"function","function":{"name":"lookup"}}],"functions":[{"name":"lookup"}],"messages":`+tc.messages+`}`)
+			normalizeChat(chat, workbuddyModel{Key: tc.model})
+			msg := chat["messages"].([]any)[1].(map[string]any)
+			if !reflect.DeepEqual(chat["tool_choice"], tc.want) {
+				t.Errorf("tool_choice = %#v, want %#v", chat["tool_choice"], tc.want)
+			}
+			if msg["content"] != tc.content {
+				t.Errorf("content = %#v, want %#v", msg["content"], tc.content)
+			}
+			if (chat["tools"] != nil) != tc.wantTools || (chat["functions"] != nil) != tc.wantTools {
+				t.Errorf("tools=%v functions=%v, wantTools=%v", chat["tools"] != nil, chat["functions"] != nil, tc.wantTools)
+			}
+		})
 	}
 }
 
@@ -230,5 +316,58 @@ func TestSessionIDsSurviveRestart(t *testing.T) {
 	again := get(dir, siteWorkBuddy)
 	if a == "" || a != again || a == other || a == get(dir, siteWorkBuddyAI) {
 		t.Error("conversation IDs must be stable and isolated by install and site")
+	}
+}
+
+func TestConversationKeyCachesPerAuthDir(t *testing.T) {
+	resetConversationKeyCache()
+	var loads atomic.Int32
+	oldLoader := loadConvKey
+	loadConvKey = func(authDir string) ([]byte, error) {
+		loads.Add(1)
+		return oldLoader(authDir)
+	}
+	t.Cleanup(func() {
+		loadConvKey = oldLoader
+		resetConversationKeyCache()
+	})
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	useTestAuthDir(t, dirA)
+
+	first := conversationKey()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := conversationKey(); !bytes.Equal(got, first) {
+				t.Errorf("concurrent conversationKey mismatch")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("loads for same authDir = %d, want 1", got)
+	}
+
+	setAuthDir(dirB)
+	second := conversationKey()
+	if bytes.Equal(first, second) {
+		t.Fatal("different auth directories shared a conversation key")
+	}
+	_ = conversationKey()
+	if got := loads.Load(); got != 2 {
+		t.Fatalf("loads after switching to second authDir = %d, want 2", got)
+	}
+
+	setAuthDir(dirA)
+	again := conversationKey()
+	if !bytes.Equal(first, again) {
+		t.Fatal("switching back to original authDir did not restore its conversation key")
+	}
+	if got := loads.Load(); got != 3 {
+		t.Fatalf("loads after switching back = %d, want 3", got)
 	}
 }

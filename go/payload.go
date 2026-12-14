@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // defaultSystem is the system message WorkBuddy's own app gives a chat that
@@ -248,8 +249,11 @@ func normalizeChat(chat map[string]any, model workbuddyModel) bool {
 	return changed
 }
 
-// WorkBuddy chat expects a string, including for a named function. A
-// disabled tool set must not become an implicit automatic choice.
+// normalizeToolChoice converts non-standard object forms of auto, required and
+// none into OpenAI's string form while leaving standard named-function objects
+// intact. A none choice drops tool definitions only when the message history
+// contains no tool calls or tool results, keeping tools paired with
+// tool_choice: "none" when history references tools.
 func normalizeToolChoice(chat map[string]any) bool {
 	choice, ok := chat["tool_choice"].(map[string]any)
 	name, _ := chat["tool_choice"].(string)
@@ -257,19 +261,18 @@ func normalizeToolChoice(chat map[string]any) bool {
 		name, _ = choice["type"].(string)
 		switch name {
 		case "none", "auto", "required":
-		case "function":
-			fn, _ := choice["function"].(map[string]any)
-			name, _ = fn["name"].(string)
-			if name == "" {
-				return false
-			}
-			chat["tool_choice"] = name
-			return true
 		default:
 			return false
 		}
 	}
 	if name == "none" {
+		if hasToolHistory(chat) {
+			if ok {
+				chat["tool_choice"] = "none"
+				return true
+			}
+			return false
+		}
 		delete(chat, "tool_choice")
 		delete(chat, "tools")
 		delete(chat, "functions")
@@ -279,6 +282,25 @@ func normalizeToolChoice(chat map[string]any) bool {
 		chat["tool_choice"] = name
 	}
 	return ok
+}
+
+func hasToolHistory(chat map[string]any) bool {
+	messages, _ := chat["messages"].([]any)
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["role"] == "tool" {
+			return true
+		}
+		if m["role"] == "assistant" {
+			if calls, _ := m["tool_calls"].([]any); len(calls) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func numberOf(v any) float64 {
@@ -331,15 +353,49 @@ var fallbackIDKey = make([]byte, 32)
 
 func init() { rand.Read(fallbackIDKey) }
 
+var (
+	convKeyMu     sync.RWMutex
+	cachedAuthDir string
+	cachedConvKey []byte
+	loadConvKey   = loadStateKey
+)
+
+func resetConversationKeyCache() {
+	convKeyMu.Lock()
+	cachedAuthDir = ""
+	cachedConvKey = nil
+	convKeyMu.Unlock()
+}
+
 func conversationKey() []byte {
-	key, err := loadStateKey(knownAuthDir())
+	dir := knownAuthDir()
+	if dir == "" {
+		return fallbackIDKey
+	}
+	convKeyMu.RLock()
+	if cachedAuthDir == dir && len(cachedConvKey) > 0 {
+		key := cachedConvKey
+		convKeyMu.RUnlock()
+		return key
+	}
+	convKeyMu.RUnlock()
+
+	convKeyMu.Lock()
+	defer convKeyMu.Unlock()
+	if cachedAuthDir == dir && len(cachedConvKey) > 0 {
+		return cachedConvKey
+	}
+	key, err := loadConvKey(dir)
 	if err != nil {
 		return fallbackIDKey
 	}
 	// Domain separation keeps the login key out of the ID hashing path.
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("workbuddy/conversation-ids/v1"))
-	return mac.Sum(nil)
+	derived := mac.Sum(nil)
+	cachedAuthDir = dir
+	cachedConvKey = derived
+	return derived
 }
 
 // idFor is the 32 hex digits WorkBuddy's own request ids are made of, derived
@@ -407,9 +463,8 @@ func hasHeader(h http.Header, name string) bool {
 	return false
 }
 
-// sessionOf is the session name CPA passes for a request, capped as its own
-// session ids are. It never goes upstream: the conversation id derived from it
-// does.
+// sessionOf is the session name CPA passes for a request. It never goes
+// upstream: the conversation id derived from it does.
 func sessionOf(headers http.Header) string {
 	for _, name := range []string{"x-session-id", "X-Session-Id", "Session-Id"} {
 		if v := strings.TrimSpace(headers.Get(name)); v != "" {

@@ -12,9 +12,10 @@ import (
 
 // sseFrame holds the joined data lines of one complete event.
 type sseFrame struct {
-	Data    []byte
-	credits *float64
-	refusal *chunkMetadata
+	Data            []byte
+	credits         *float64
+	refusal         *chunkMetadata
+	measurementOnly bool
 }
 
 // sseBuffer collects a byte stream and cuts it into complete events, so a chunk
@@ -87,9 +88,25 @@ func frameOf(raw []byte) (sseFrame, bool) {
 		frame.credits = reportedCredits(meta.Usage)
 		if meta.refused() || (meta.Error != nil && meta.hasError()) {
 			frame.refusal = &meta
+		} else if strings.EqualFold(strings.TrimSpace(meta.Type), "usage") && len(bytes.TrimSpace(meta.Choices)) == 0 && !usageHasTokens(meta.Usage) {
+			frame.measurementOnly = true
 		}
 	}
 	return frame, true
+}
+
+func usageHasTokens(raw json.RawMessage) bool {
+	var u struct {
+		PromptTokens     *int `json:"prompt_tokens"`
+		CompletionTokens *int `json:"completion_tokens"`
+		TotalTokens      *int `json:"total_tokens"`
+		InputTokens      *int `json:"input_tokens"`
+		OutputTokens     *int `json:"output_tokens"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &u) != nil {
+		return false
+	}
+	return u.PromptTokens != nil || u.CompletionTokens != nil || u.TotalTokens != nil || u.InputTokens != nil || u.OutputTokens != nil
 }
 
 // toolAcc is one tool call being assembled across chunks.
@@ -351,6 +368,9 @@ func (r upstreamResponse) aggregateStream(body []byte) ([]byte, *float64, error)
 		}
 		if frame.credits != nil {
 			credits = frame.credits
+		}
+		if frame.measurementOnly {
+			continue
 		}
 		builder.feed(frame.Data)
 	}

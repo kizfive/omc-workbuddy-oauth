@@ -318,9 +318,12 @@ still serve inference but do not export this measurement.
 
 The chat request body is shaped for the endpoint:
 
-- Named functions and object-form `auto` and `required` choices become strings.
-  A `none` choice removes tool definitions. Kimi K3.1 Pro receives a space for
-  a tool-only assistant turn that otherwise has null or empty text.
+- Object-form `auto`, `required` and `none` choices become strings while
+  standard named-function objects (`{"type":"function","function":{"name":...}}`)
+  are preserved. A `none` choice removes tool definitions only when the
+  conversation history contains no tool calls or tool results; otherwise
+  `tool_choice: "none"` is kept alongside `tools`. Kimi K3.1 Pro receives a
+  space for a tool-only assistant turn that otherwise has null or empty text.
 
 - `max_completion_tokens` becomes `max_tokens`, and `developer` becomes `system`.
 - A chat that does not open with a system message is given WorkBuddy's own default
@@ -416,7 +419,8 @@ that credential for the model and try another credential or provider. The
 plugin never retries the request, switches accounts or sets host routing rules.
 
 On CPA v8.1.25, operators who want fallback without cooldown for these refusals
-can use the following **CPA** rule under `oauth` (not a plugin setting). This
+can use the following **CPA** rule under `oauth` (not a plugin setting; flat
+configuration files use the top-level key `oauth-request-scoped-errors`). This
 can still try other WorkBuddy credentials before reaching a backup provider.
 
 ```yaml

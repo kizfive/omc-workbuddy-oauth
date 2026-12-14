@@ -49,15 +49,16 @@ type tokenAnswer struct {
 	UID              string          `json:"uid"`
 }
 
-// Access expiry belongs to a specific token. A rotation without a lifetime
-// uses the unknown-expiry schedule, while omitted refresh fields survive.
+// Token expiry belongs to a specific token. A rotation without a lifetime
+// clears the stale deadline so omitted fields do not keep an obsolete one.
 func merge(c credential, got tokenAnswer) credential {
 	if v := strings.TrimSpace(got.AccessToken); v != "" && v != c.Access {
 		c.Access = v
 		c.Expires = 0
 	}
-	if v := strings.TrimSpace(got.RefreshToken); v != "" {
+	if v := strings.TrimSpace(got.RefreshToken); v != "" && v != c.Refresh {
 		c.Refresh = v
+		c.RefreshExpires = 0
 	}
 	if v := strings.TrimSpace(got.Domain); v != "" {
 		c.Domain = v
@@ -426,8 +427,12 @@ func scheduleRefresh(a *pluginapi.AuthData, c credential) {
 			next = now.Add(time.Minute)
 		}
 	}
+	interval := next.Sub(now).Round(time.Second)
+	if interval < time.Minute {
+		interval = time.Minute
+	}
 	a.NextRefreshAfter = next
-	a.Attributes = map[string]string{"refresh_interval": next.Sub(now).String()}
+	a.Attributes = map[string]string{"refresh_interval": interval.String()}
 }
 
 // refreshCredential spends the refresh token. WorkBuddy rotates it, so a

@@ -172,7 +172,7 @@ func closeHostStream(id string) {
 func emitStreamChunk(id string, payload []byte, measurements []usageMeasurement) error {
 	return hostRPC("host.stream.emit", struct {
 		StreamID          string             `json:"stream_id"`
-		Payload           []byte             `json:"payload"`
+		Payload           []byte             `json:"payload,omitempty"`
 		UsageMeasurements []usageMeasurement `json:"usage_measurements,omitempty"`
 	}{id, payload, measurements}, nil)
 }
@@ -293,7 +293,7 @@ func (p *streamPump) read() ([]sseFrame, error) {
 
 // Keep the first batch until CPA knows whether it can open the client stream.
 func (p *streamPump) first() ([]sseFrame, error) {
-	for attempt := 0; attempt < 8 && !p.done; attempt++ {
+	for attempt := 0; !p.done && (attempt < 8 || p.jsonBody != nil); attempt++ {
 		frames, err := p.read()
 		if err != nil {
 			return nil, err
@@ -318,7 +318,15 @@ func (p *streamPump) deliver(frames []sseFrame) bool {
 			closeHostStreamWith(p.target, err.Error(), err)
 			return false
 		}
-		if emitStreamFrame(p.target, framedEvent(frame.Data), creditMeasurements(frame.credits)) != nil {
+		measurements := creditMeasurements(frame.credits)
+		if frame.measurementOnly {
+			if len(measurements) > 0 && emitStreamFrame(p.target, nil, measurements) != nil {
+				closeStream(p.target, "client stream closed")
+				return false
+			}
+			continue
+		}
+		if emitStreamFrame(p.target, framedEvent(frame.Data), measurements) != nil {
 			closeStream(p.target, "client stream closed")
 			return false
 		}
