@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -97,6 +101,39 @@ func TestNormalizeChatRewordsRefusedLines(t *testing.T) {
 	}
 }
 
+func TestNormalizeChatDropsEmptySystemWithoutDuplicatingTheTail(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"leading", `[{"role":"system","content":"x-anthropic-billing-header: test"},{"role":"user","content":"hi"}]`, `[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"hi"}]`},
+		{"parts", `[{"role":"system","content":"keep"},{"role":"system","content":[{"type":"text","text":"x-anthropic-billing-header: test"}]},{"role":"tool","content":"result"}]`, `[{"role":"system","content":"keep"},{"role":"tool","content":"result"}]`},
+		{"only", `[{"role":"system","content":"x-anthropic-billing-header: test"}]`, `[{"role":"system","content":"You are a helpful assistant."}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat := chatOf(t, `{"messages":`+tc.input+`}`)
+			normalizeChat(chat, workbuddyModel{})
+			want := chatOf(t, `{"messages":`+tc.want+`}`)
+			if !reflect.DeepEqual(chat, want) {
+				t.Fatalf("normalized = %#v, want %#v", chat, want)
+			}
+		})
+	}
+}
+
+func TestAttendSeparatesRepeatedTurnsAndSessions(t *testing.T) {
+	user := map[string]any{"role": "user", "content": "continue"}
+	turn := func(session string, messages ...any) string {
+		h := http.Header{}
+		attend(h, messages, session, credential{UID: "u"})
+		return h.Get("X-Conversation-Request-ID")
+	}
+	first := turn("a", user)
+	if first == turn("b", user) || first == turn("a", user, map[string]any{"role": "assistant", "content": "ok"}, user) {
+		t.Fatal("distinct sends shared a turn id")
+	}
+	if first != turn("a", user, map[string]any{"role": "tool", "content": "ok"}) {
+		t.Fatal("a tool result started a new turn")
+	}
+}
+
 func TestAttendKeepsOneSendOneTurn(t *testing.T) {
 	c := credential{UID: "u-1", EnterpriseID: "ent-1"}
 	messages := []any{
@@ -161,5 +198,176 @@ func TestUserTextsReadsTextParts(t *testing.T) {
 	}}}
 	if got := userTexts(messages); len(got) != 1 || got[0] != "look:\nand say" {
 		t.Fatalf("texts = %v", got)
+	}
+}
+
+func TestToolChoiceAndCallOnlyTurns(t *testing.T) {
+	namedChoice := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
+	for _, tc := range []struct {
+		name      string
+		model     string
+		choice    string
+		messages  string
+		want      any
+		wantTools bool
+		content   any
+	}{
+		{
+			name:      "named function preserved and kimi tool-only gets space",
+			model:     "kimi-k3.1-pro",
+			choice:    `{"type":"function","function":{"name":"lookup"}}`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      namedChoice,
+			wantTools: true,
+			content:   " ",
+		},
+		{
+			name:      "named function preserved for non-kimi model",
+			model:     "gpt-5.5",
+			choice:    `{"type":"function","function":{"name":"lookup"}}`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      namedChoice,
+			wantTools: true,
+			content:   nil,
+		},
+		{
+			name:      "object auto normalized to string",
+			model:     "glm-5.3",
+			choice:    `{"type":"auto"}`,
+			messages:  `[{"role":"user","content":"hi"}]`,
+			want:      "auto",
+			wantTools: true,
+			content:   "hi",
+		},
+		{
+			name:      "object required normalized to string",
+			model:     "glm-5.3",
+			choice:    `{"type":"required"}`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      "required",
+			wantTools: true,
+			content:   nil,
+		},
+		{
+			name:      "none without tool history removes tools and functions",
+			model:     "glm-5.3",
+			choice:    `"none"`,
+			messages:  `[{"role":"user","content":"summarize"}]`,
+			want:      nil,
+			wantTools: false,
+			content:   "summarize",
+		},
+		{
+			name:      "object none without tool history removes tools and functions",
+			model:     "glm-5.3",
+			choice:    `{"type":"none"}`,
+			messages:  `[{"role":"user","content":"summarize"}]`,
+			want:      nil,
+			wantTools: false,
+			content:   "summarize",
+		},
+		{
+			name:      "string none with assistant tool_calls preserves tools",
+			model:     "glm-5.3",
+			choice:    `"none"`,
+			messages:  `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]`,
+			want:      "none",
+			wantTools: true,
+			content:   nil,
+		},
+		{
+			name:      "object none with tool role message normalizes to string and preserves tools",
+			model:     "glm-5.3",
+			choice:    `{"type":"none"}`,
+			messages:  `[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"call_1","content":"done"}]`,
+			want:      "none",
+			wantTools: true,
+			content:   "hi",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat := chatOf(t, `{"tool_choice":`+tc.choice+`,"tools":[{"type":"function","function":{"name":"lookup"}}],"functions":[{"name":"lookup"}],"messages":`+tc.messages+`}`)
+			normalizeChat(chat, workbuddyModel{Key: tc.model})
+			msg := chat["messages"].([]any)[1].(map[string]any)
+			if !reflect.DeepEqual(chat["tool_choice"], tc.want) {
+				t.Errorf("tool_choice = %#v, want %#v", chat["tool_choice"], tc.want)
+			}
+			if msg["content"] != tc.content {
+				t.Errorf("content = %#v, want %#v", msg["content"], tc.content)
+			}
+			if (chat["tools"] != nil) != tc.wantTools || (chat["functions"] != nil) != tc.wantTools {
+				t.Errorf("tools=%v functions=%v, wantTools=%v", chat["tools"] != nil, chat["functions"] != nil, tc.wantTools)
+			}
+		})
+	}
+}
+
+func TestSessionIDsSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	useTestAuthDir(t, dir)
+	get := func(dir, site string) string {
+		setAuthDir(dir)
+		h := http.Header{}
+		attend(h, nil, "same session", credential{UID: "user", Site: site})
+		return h.Get("X-Conversation-ID")
+	}
+	a := get(dir, siteWorkBuddy)
+	other := get(t.TempDir(), siteWorkBuddy)
+	again := get(dir, siteWorkBuddy)
+	if a == "" || a != again || a == other || a == get(dir, siteWorkBuddyAI) {
+		t.Error("conversation IDs must be stable and isolated by install and site")
+	}
+}
+
+func TestConversationKeyCachesPerAuthDir(t *testing.T) {
+	resetConversationKeyCache()
+	var loads atomic.Int32
+	oldLoader := loadConvKey
+	loadConvKey = func(authDir string) ([]byte, error) {
+		loads.Add(1)
+		return oldLoader(authDir)
+	}
+	t.Cleanup(func() {
+		loadConvKey = oldLoader
+		resetConversationKeyCache()
+	})
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	useTestAuthDir(t, dirA)
+
+	first := conversationKey()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := conversationKey(); !bytes.Equal(got, first) {
+				t.Errorf("concurrent conversationKey mismatch")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("loads for same authDir = %d, want 1", got)
+	}
+
+	setAuthDir(dirB)
+	second := conversationKey()
+	if bytes.Equal(first, second) {
+		t.Fatal("different auth directories shared a conversation key")
+	}
+	_ = conversationKey()
+	if got := loads.Load(); got != 2 {
+		t.Fatalf("loads after switching to second authDir = %d, want 2", got)
+	}
+
+	setAuthDir(dirA)
+	again := conversationKey()
+	if !bytes.Equal(first, again) {
+		t.Fatal("switching back to original authDir did not restore its conversation key")
+	}
+	if got := loads.Load(); got != 3 {
+		t.Fatalf("loads after switching back = %d, want 3", got)
 	}
 }

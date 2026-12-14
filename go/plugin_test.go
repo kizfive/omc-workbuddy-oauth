@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -58,6 +59,17 @@ func testCredential(site string) []byte {
 	return raw
 }
 
+func useTestAuthDir(t *testing.T, dir string) {
+	t.Helper()
+	old := knownAuthDir()
+	setAuthDir(dir)
+	t.Cleanup(func() {
+		authDirState.Lock()
+		authDirState.dir = old
+		authDirState.Unlock()
+	})
+}
+
 // resetPluginState clears the caches one test's fixture would otherwise leak into
 // the next.
 func resetPluginState() {
@@ -74,6 +86,7 @@ func resetPluginState() {
 	denials = map[string]map[string]modelDenial{}
 	denialsLoaded = false
 	denialMu.Unlock()
+	resetConversationKeyCache()
 	_ = configure(nil)
 }
 
@@ -211,6 +224,160 @@ func TestPollLoginEndsAFlowItCannotResume(t *testing.T) {
 	}
 }
 
+func TestHostRefreshSchedule(t *testing.T) {
+	c := testAccount(t)
+	c.Refresh = "test-refresh"
+	c.Expires = time.Now().Add(time.Hour).UnixMilli()
+	a := authFor(c)
+	raw := map[string]any{}
+	_ = json.Unmarshal(a.StorageJSON, &raw)
+	raw["type"] = credentialProvider
+	parsed := parseAuth(pluginapi.AuthParseRequest{RawJSON: mustJSON(t, raw)})
+	sender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonReply(200, `{"code":0,"data":{"accessToken":"new","refreshToken":"rotated","expiresIn":3600}}`), nil
+	}}
+	resp, err := refreshCredential(pluginapi.AuthRefreshRequest{StorageJSON: a.StorageJSON}, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, auth := range []pluginapi.AuthData{a, parsed.Auth, resp.Auth} {
+		rawInterval := auth.Attributes["refresh_interval"]
+		interval, err := time.ParseDuration(rawInterval)
+		if err != nil || interval < 54*time.Minute || interval > 55*time.Minute {
+			t.Errorf("invalid host refresh interval %v", interval)
+		}
+		if interval != interval.Truncate(time.Second) || strings.Contains(rawInterval, ".") {
+			t.Errorf("refresh_interval not rounded to whole seconds: %q", rawInterval)
+		}
+		for _, k := range []string{"refresh", "refresh_token", "access", "access_token"} {
+			if _, ok := auth.Metadata[k]; ok {
+				t.Errorf("credential in metadata: %s", k)
+			}
+		}
+	}
+	c.Refresh = ""
+	if !authFor(c).NextRefreshAfter.IsZero() {
+		t.Error("scheduled a non-renewable credential")
+	}
+}
+
+func TestScheduleRefreshRespectsRefreshExpires(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name              string
+		accessRemaining   time.Duration
+		refreshRemaining  time.Duration
+		wantInterval      time.Duration
+		wantBeforeRefresh bool
+	}{
+		{
+			name:              "refresh expires sooner than access token",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  10 * time.Minute,
+			wantInterval:      5 * time.Minute,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "refresh expires within refreshLead but above 1m floor",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  3 * time.Minute,
+			wantInterval:      time.Minute,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "refresh expires under 1m floor must stay strictly before refresh expiry",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  40 * time.Second,
+			wantInterval:      20 * time.Second,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "unknown access expiry with soon refresh expiry schedules before refresh expiry",
+			accessRemaining:   0,
+			refreshRemaining:  30 * time.Second,
+			wantInterval:      15 * time.Second,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "unknown access expiry with long refresh expiry keeps refreshLead",
+			accessRemaining:   0,
+			refreshRemaining:  24 * time.Hour,
+			wantInterval:      refreshLead,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "sub-second refresh remaining stays strictly before refresh expiry",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  500 * time.Millisecond,
+			wantInterval:      250 * time.Millisecond,
+			wantBeforeRefresh: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testAccount(t)
+			c.Refresh = "rt-live"
+			if tc.accessRemaining > 0 {
+				c.Expires = now.Add(tc.accessRemaining).UnixMilli()
+			} else {
+				c.Expires = 0
+			}
+			refreshAt := now.Add(tc.refreshRemaining)
+			c.RefreshExpires = refreshAt.UnixMilli()
+
+			var auth pluginapi.AuthData
+			scheduleRefreshAt(&auth, c, now)
+			interval, err := time.ParseDuration(auth.Attributes["refresh_interval"])
+			if err != nil {
+				t.Fatalf("invalid refresh_interval %q: %v", auth.Attributes["refresh_interval"], err)
+			}
+			if interval != tc.wantInterval {
+				t.Fatalf("refresh_interval = %v, want %v", interval, tc.wantInterval)
+			}
+			if tc.wantBeforeRefresh {
+				if !auth.NextRefreshAfter.Before(refreshAt) {
+					t.Fatalf("NextRefreshAfter %v is not before RefreshExpires %v", auth.NextRefreshAfter, refreshAt)
+				}
+				if !now.Add(interval).Before(refreshAt) {
+					t.Fatalf("now+interval %v is not before RefreshExpires %v", now.Add(interval), refreshAt)
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshWithoutExpiryDropsStaleDeadline(t *testing.T) {
+	c := testAccount(t)
+	c.Expires = time.Now().Add(refreshLead).UnixMilli()
+	c.RefreshExpires = time.Now().Add(24 * time.Hour).UnixMilli()
+	sender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonReply(200, `{"code":0,"data":{"accessToken":"new"}}`), nil
+	}}
+	resp, err := refreshCredential(pluginapi.AuthRefreshRequest{StorageJSON: authFor(c).StorageJSON}, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readCredential(resp.Auth.StorageJSON)
+	if err != nil || !got.expiry().IsZero() || got.Refresh != c.Refresh || got.RefreshExpires != c.RefreshExpires {
+		t.Fatalf("unexpected credential lifetime after rotation: expiry=%v, err=%v", got.expiry(), err)
+	}
+	if interval := resp.Auth.Attributes["refresh_interval"]; interval != refreshLead.String() {
+		t.Fatalf("unknown expiry: refresh_interval=%q", interval)
+	}
+
+	// Rotating the refresh token without a new refresh expiry must clear the old deadline.
+	rotatedSender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonReply(200, `{"code":0,"data":{"accessToken":"new-2","refreshToken":"rt-rotated"}}`), nil
+	}}
+	resp, err = refreshCredential(pluginapi.AuthRefreshRequest{StorageJSON: authFor(c).StorageJSON}, rotatedSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = readCredential(resp.Auth.StorageJSON)
+	if err != nil || got.Refresh != "rt-rotated" || got.RefreshExpires != 0 {
+		t.Fatalf("rotated refresh token kept stale RefreshExpires: %+v (err=%v)", got, err)
+	}
+}
+
 func TestRefreshRotatesTokens(t *testing.T) {
 	resetPluginState()
 	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
@@ -261,6 +428,8 @@ func TestRefreshPreservesManagementFields(t *testing.T) {
 		"headers":         map[string]any{"X-Test": "1"},
 		"excluded_models": []any{"m1"},
 		"model_aliases":   []any{map[string]any{"name": "m", "alias": "a"}},
+
+		"request_scoped_errors": []any{map[string]any{"status": 403, "match": []any{"(11128"}, "action": "continue"}},
 	}
 	resp, err := refreshCredential(pluginapi.AuthRefreshRequest{AuthID: "workbuddy-x.json", StorageJSON: testCredential(siteWorkBuddyAI), Metadata: metadata}, sender)
 	if err != nil {
@@ -499,6 +668,87 @@ func TestExecuteMapsRefusals(t *testing.T) {
 	}
 }
 
+func TestChannelRefusalLeavesCredentialSelectionToCPA(t *testing.T) {
+	resetPluginState()
+	chats := 0
+	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, modelsPath) {
+			return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`), nil
+		}
+		chats++
+		if chats == 1 {
+			return jsonReply(400, `{"code":11128,"msg":"channel refused"}`), nil
+		}
+		return jsonReply(200, `data: {"choices":[{"delta":{"content":"ok"}}]}`), nil
+	}}
+	req := pluginapi.ExecutorRequest{
+		AuthID: "first", StorageJSON: testCredential(siteWorkBuddy), Model: "glm-5.3",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		Metadata: map[string]any{"request_id": "same-request"},
+	}
+	_, err := execute(req, sender)
+	var detail *pluginabi.Error
+	if !errors.As(err, &detail) || detail.Code != "forbidden" || detail.HTTPStatus != 403 || detail.CredentialScoped || detail.Retryable || chats != 1 {
+		t.Fatalf("first dispatch: calls=%d, err=%v", chats, err)
+	}
+	// Only a new host dispatch may try another credential, even with the same lifecycle ID.
+	c := testAccount(t)
+	c.UID = "other"
+	req.AuthID = "second"
+	req.StorageJSON = mustJSON(t, c)
+	out, err := execute(req, sender)
+	if err != nil || chats != 2 || !strings.Contains(string(out.Payload), `"content":"ok"`) {
+		t.Fatalf("second host dispatch: calls=%d, err=%v", chats, err)
+	}
+}
+
+func TestExecutePreservesRefusalInOKResponse(t *testing.T) {
+	resetPluginState()
+	const refusal = `{"error":{"data":{"code":11128,"msg":"invalid data: channel refused","requestId":"trace-123"}}}`
+	for _, raw := range []string{refusal, "data: " + refusal + "\n\n"} {
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/v3/config") {
+				return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`), nil
+			}
+			return jsonReply(200, raw), nil
+		}}
+		_, err := execute(pluginapi.ExecutorRequest{Model: "glm-5.3", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`), StorageJSON: testCredential(siteWorkBuddy)}, sender)
+		var detail *pluginabi.Error
+		if !errors.As(err, &detail) || detail.Code != "forbidden" || !strings.Contains(detail.Message, "upstream HTTP 200") || !strings.Contains(detail.Message, "trace-123") {
+			t.Fatalf("unexpected refusal for %q: %#v", raw, err)
+		}
+	}
+}
+
+func TestEmptyStreamDoesNotExposeRawEvents(t *testing.T) {
+	reply := upstreamResponse{credential: testAccount(t), status: http.StatusOK}
+	_, _, err := reply.aggregateStream([]byte(": upstream comment\n\ndata: [DONE]\n\n"))
+	var detail *pluginabi.Error
+	if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusBadGateway || strings.Contains(detail.Message, "upstream comment") || strings.Contains(detail.Message, "[DONE]") {
+		t.Fatalf("empty stream: %v", err)
+	}
+}
+
+func TestStreamRefusalAfterContentStopsDelivery(t *testing.T) {
+	var emitted int
+	var detail *pluginabi.Error
+	emitStreamFrame = func(string, []byte, []usageMeasurement) error { emitted++; return nil }
+	closeHostStreamWith = func(_, _ string, err error) { errors.As(err, &detail) }
+	defer func() {
+		emitStreamFrame = emitStreamChunk
+		closeHostStreamWith = closeStreamWithError
+	}()
+	pump := streamPump{reply: upstreamResponse{credential: testAccount(t), status: 200}}
+	frames := pump.buffer.push([]byte(`data: {"choices":[{"delta":{"content":"ok"}}]}
+
+data: {"code":11128,"msg":"Illegal API invocation from an unapproved channel","usage":{"credit":"0"}}
+
+`))
+	if pump.deliver(frames) || emitted != 1 || detail == nil || detail.Code != "forbidden" {
+		t.Fatalf("emitted %d frames, detail = %#v", emitted, detail)
+	}
+}
+
 func TestExecuteRejectsUnknownModels(t *testing.T) {
 	resetPluginState()
 	sender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
@@ -532,6 +782,7 @@ func TestExecuteStreamForwardsFrames(t *testing.T) {
 	}
 	readStreamChunk = func(id string) (hostReadResponse, error) {
 		if next >= len(chunks) {
+			t.Error("host stream read again after Done")
 			return hostReadResponse{Done: true}, nil
 		}
 		chunk := chunks[next]
@@ -653,6 +904,112 @@ func TestExecuteStreamFramesTailAndPrefixedEvents(t *testing.T) {
 	}
 }
 
+func TestStreamWithoutSSEEvents(t *testing.T) {
+	old := readStreamChunk
+	defer func() { readStreamChunk = old }()
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"code":11128,"msg":"channel refused"}`, 403},
+		{"  {\n\n\"code\":11128,\"msg\":\"data: refused\"}\n\n", 403},
+		{": heartbeat\n\ndata: [DONE]\n\n", 502},
+		{"", 502},
+	} {
+		left := tc.body
+		readStreamChunk = func(string) (hostReadResponse, error) {
+			n := min(7, len(left))
+			part := left[:n]
+			left = left[n:]
+			return hostReadResponse{Payload: []byte(part), Done: left == ""}, nil
+		}
+		p := streamPump{reply: upstreamResponse{credential: testAccount(t), status: 200}}
+		_, err := p.first()
+		var detail *pluginabi.Error
+		if !errors.As(err, &detail) || detail.HTTPStatus != tc.status || (tc.status == 403 && detail.Code != "forbidden") {
+			t.Errorf("%q: got %v, want %d", tc.body, err, tc.status)
+		}
+	}
+
+	// A fragmented JSON refusal split across more than 8 reads must still be caught in first().
+	body := `{"code":11128,"msg":"channel refused across many fragments","requestId":"trace-frag"}`
+	reads := 0
+	left := body
+	readStreamChunk = func(string) (hostReadResponse, error) {
+		reads++
+		if reads <= 2 {
+			return hostReadResponse{Payload: []byte("  "), Done: false}, nil
+		}
+		n := min(4, len(left))
+		part := left[:n]
+		left = left[n:]
+		return hostReadResponse{Payload: []byte(part), Done: left == ""}, nil
+	}
+	p := streamPump{reply: upstreamResponse{credential: testAccount(t), status: 200}}
+	_, err := p.first()
+	var detail *pluginabi.Error
+	if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusForbidden || detail.Code != "forbidden" || reads <= 8 {
+		t.Fatalf("fragmented JSON refusal: reads=%d err=%#v", reads, err)
+	}
+}
+
+func TestStreamStandaloneUsageEventEmitsMeasurementOnly(t *testing.T) {
+	old := emitStreamFrame
+	defer func() { emitStreamFrame = old }()
+	type emittedItem struct {
+		payload      []byte
+		measurements []usageMeasurement
+	}
+	var got []emittedItem
+	emitStreamFrame = func(_ string, payload []byte, measurements []usageMeasurement) error {
+		got = append(got, emittedItem{
+			payload:      append([]byte(nil), payload...),
+			measurements: append([]usageMeasurement(nil), measurements...),
+		})
+		return nil
+	}
+	for _, usageEvent := range []string{
+		`{"type":"usage","usage":{"credit":0.03}}`,
+		`{"type":"usage","choices":[],"usage":{"credit":0.03}}`,
+		`{"type":"usage","choices":null,"usage":{"credit":0.03}}`,
+	} {
+		got = nil
+		raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: " + usageEvent + "\n\n"
+		p := streamPump{reply: upstreamResponse{credential: testAccount(t), status: http.StatusOK}}
+		if !p.deliver(p.buffer.push([]byte(raw))) {
+			t.Fatalf("%s: deliver stopped early", usageEvent)
+		}
+		if len(got) != 2 {
+			t.Fatalf("%s: emitted %d items, want 2: %+v", usageEvent, len(got), got)
+		}
+		if len(got[0].payload) == 0 || len(got[0].measurements) != 0 {
+			t.Fatalf("%s: content frame = %+v", usageEvent, got[0])
+		}
+		if len(got[1].payload) != 0 || len(got[1].measurements) != 1 || got[1].measurements[0].Name != "credits" || *got[1].measurements[0].Value != 0.03 {
+			t.Fatalf("%s: standalone usage frame = %+v", usageEvent, got[1])
+		}
+
+		// Buffered aggregation must also preserve token usage while recording standalone credits.
+		buffered := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" +
+			"data: " + usageEvent + "\n\n"
+		payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(buffered))
+		if err != nil || credits == nil || *credits != 0.03 || !strings.Contains(string(payload), `"total_tokens":11`) {
+			t.Fatalf("%s: aggregateStream = %s, credits=%v, err=%v", usageEvent, payload, credits, err)
+		}
+	}
+
+	// Even a non-typed trailing credit-only chunk must not clobber earlier token usage in aggregateStream.
+	bufferedUntyped := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" +
+		"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"credit\":0.04}}\n\n"
+	payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(bufferedUntyped))
+	if err != nil || credits == nil || *credits != 0.04 || !strings.Contains(string(payload), `"total_tokens":11`) {
+		t.Fatalf("untyped trailing credit chunk clobbered usage: %s, credits=%v, err=%v", payload, credits, err)
+	}
+}
+
 func TestExecuteStreamRejectsARefusalInsideAnOKStream(t *testing.T) {
 	resetPluginState()
 	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
@@ -664,16 +1021,22 @@ func TestExecuteStreamRejectsARefusalInsideAnOKStream(t *testing.T) {
 	readStreamChunk = func(id string) (hostReadResponse, error) {
 		return hostReadResponse{Payload: []byte("data: {\"code\":11128,\"msg\":\"Illegal API invocation from an unapproved channel\"}\n\n"), Done: true}, nil
 	}
-	emitStreamFrame = func(string, []byte, []usageMeasurement) error { return nil }
+	finished := make(chan struct{})
+	pumpFinished = func(string) { close(finished) }
 	defer func() {
 		openHTTPStream = openUpstreamStream
 		readStreamChunk = readHostStream
-		emitStreamFrame = emitStreamChunk
+		pumpFinished = nil
 	}()
 	body, _ := json.Marshal(map[string]any{"model": "glm-5.3", "messages": []map[string]any{{"role": "user", "content": "hi"}}})
 	_, err := executeStream(pluginapi.ExecutorRequest{Model: "glm-5.3", Payload: body, StorageJSON: testCredential(siteWorkBuddy)}, "cb", "stream-out", sender)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream pump did not finish")
+	}
 	var perr *pluginabi.Error
-	if !errors.As(err, &perr) || perr.HTTPStatus != http.StatusForbidden {
+	if !errors.As(err, &perr) || perr.HTTPStatus != http.StatusForbidden || perr.Code != "forbidden" {
 		t.Fatalf("err = %#v", err)
 	}
 }
@@ -718,6 +1081,25 @@ func TestDenialsArePerAccountAndLapse(t *testing.T) {
 	denialMu.Unlock()
 	if got := offerable(one, models); len(got) != 2 {
 		t.Fatalf("a lapsed refusal still hides %v", got)
+	}
+}
+
+func TestDeniedModelCannotReturnFromShippedCatalogue(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	sender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonReply(200, `{"code":0,"data":{"models":[{"id":"auto"}]}}`), nil
+	}}
+	for _, site := range []string{siteWorkBuddy, siteWorkBuddyAI} {
+		c := credential{Site: site, UID: "user-1"}
+		spec := mustSpec(t, site)
+		if _, ok := findModel(sender, c, spec, "glm-5.3"); !ok {
+			t.Fatalf("%s: missing fallback before denial", site)
+		}
+		denyModel(c, "glm-5.3", "test-plan")
+		if _, ok := findModel(sender, c, spec, "GLM-5.3"); ok {
+			t.Errorf("%s: fallback restored a denied model", site)
+		}
 	}
 }
 
@@ -772,11 +1154,87 @@ func TestAnExcludeEntryThatIsNotAModelIdIsRefused(t *testing.T) {
 	}
 }
 
+func TestModelAvailabilityByEnterprise(t *testing.T) {
+	resetPluginState()
+	dir := t.TempDir()
+	useTestAuthDir(t, dir)
+	personal := testAccount(t)
+	team, other := personal, personal
+	team.EnterpriseID, other.EnterpriseID = "one", "two"
+	sender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`), nil
+	}}
+	for _, c := range []credential{personal, team, other, team} {
+		fetchListing(sender, c, mustSpec(t, c.Site), false)
+	}
+	if sender.count() != 3 {
+		t.Errorf("got %d catalogue requests for three account contexts", sender.count())
+	}
+	denyModel(personal, "glm-5.3", "personal_free_user")
+	denyModel(team, "other-model", "team")
+	for _, phase := range []string{"in memory", "after reload"} {
+		if !modelDenied(personal, "glm-5.3") || modelDenied(team, "glm-5.3") || !modelDenied(team, "other-model") || modelDenied(other, "other-model") || modelDenied(personal, "other-model") {
+			t.Errorf("incorrect model denial scope %s", phase)
+		}
+		resetPluginState()
+	}
+	data, err := os.ReadFile(filepath.Join(dir, denialsFileName))
+	var store denialStore
+	if err != nil || json.Unmarshal(data, &store) != nil || store.Accounts[personal.Site+":"+personal.UID]["glm-5.3"].Until.IsZero() {
+		t.Fatal("legacy personal denial key changed")
+	}
+
+	// Whitespace-only EnterpriseID must share the personal key; surrounding spaces must trim.
+	spacedPersonal := personal
+	spacedPersonal.EnterpriseID = "   "
+	spacedTeam := team
+	spacedTeam.EnterpriseID = " one "
+	if listingKey(spacedPersonal) != listingKey(personal) || listingKey(spacedTeam) != listingKey(team) {
+		t.Fatalf("listingKey did not trim EnterpriseID: %q vs %q, %q vs %q",
+			listingKey(spacedPersonal), listingKey(personal), listingKey(spacedTeam), listingKey(team))
+	}
+
+	// Cold-start denyModel must load existing persisted denials before writing.
+	resetPluginState()
+	denyModel(other, "cold-model", "other")
+	resetPluginState()
+	if !modelDenied(personal, "glm-5.3") || !modelDenied(team, "other-model") || !modelDenied(other, "cold-model") {
+		t.Fatal("cold-start denyModel overwrote existing persisted denials")
+	}
+}
+
+func TestConcurrentDenyModelPreservesAllPersistedEntries(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	account := testAccount(t)
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			denyModel(account, fmt.Sprintf("model-%02d", i), "free")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	// Reload from disk into clean memory and ensure no concurrent save lost an entry.
+	resetPluginState()
+	for i := range workers {
+		model := fmt.Sprintf("model-%02d", i)
+		if !modelDenied(account, model) {
+			t.Fatalf("persisted denial missing after concurrent saves: %s", model)
+		}
+	}
+}
+
 func TestARefusalOutlivesTheProcess(t *testing.T) {
 	resetPluginState()
 	dir := t.TempDir()
-	setAuthDir(dir)
-	defer setAuthDir("")
+	useTestAuthDir(t, dir)
 	one := credential{Site: siteWorkBuddyAI, UID: "user-1"}
 	denyModel(one, "gpt-6-luna", "personal_free_user")
 	if !modelDenied(one, "gpt-6-luna") {
@@ -815,6 +1273,31 @@ func TestARefusalOutlivesTheProcess(t *testing.T) {
 	denialMu.Unlock()
 	if modelDenied(one, "gpt-6-luna") {
 		t.Fatal("a lapsed refusal was read back")
+	}
+}
+
+func TestOfflineModelCannotReturnViaFallback(t *testing.T) {
+	resetPluginState()
+	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, modelsPath) {
+			return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3","auto"]}],"models":[{"id":"glm-5.3"},{"id":"auto"}]}}`), nil
+		}
+		return jsonReply(400, `{"code":11166,"msg":"model is offline"}`), nil
+	}}
+	req := pluginapi.ExecutorRequest{StorageJSON: testCredential(siteWorkBuddy), Model: "glm-5.3", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}
+	for i := 0; i < 2; i++ {
+		_, err := execute(req, sender)
+		var detail *pluginabi.Error
+		if !errors.As(err, &detail) || detail.Code != "unknown_model" {
+			t.Errorf("attempt %d: %v", i, err)
+		}
+	}
+	if sender.count() != 2 {
+		t.Fatalf("want one config read and one chat, got %d", sender.count())
+	}
+	out, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: req.StorageJSON}, sender)
+	if err != nil || len(out.Models) != 1 || out.Models[0].ID != "auto" {
+		t.Fatalf("offline model still advertised: %v %v", out, err)
 	}
 }
 
@@ -893,27 +1376,23 @@ func TestAPlanRefusalUsesTheModelSupportCode(t *testing.T) {
 // refusal as a statusless 500 and no cooldown or rotation follows.
 func TestAMidStreamRefusalClosesWithItsStatus(t *testing.T) {
 	resetPluginState()
-	previous := firstFrameWindow
-	firstFrameWindow = 40 * time.Millisecond
-	defer func() { firstFrameWindow = previous }()
 	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		return jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`), nil
 	}}
 	openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
 		return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: "stream-1"}, nil
 	}
-	// Silence first, past the window, so the client is answered before the
-	// refusal shows; then the refusal, as WorkBuddy writes one into an OK stream.
-	reads := 0
-	readStreamChunk = func(id string) (hostReadResponse, error) {
-		reads++
-		if reads <= 2 {
-			time.Sleep(30 * time.Millisecond)
-			return hostReadResponse{}, nil
-		}
+	// Hold the first read until executeStream has returned the client headers.
+	previous := firstFrameWindow
+	firstFrameWindow = 0
+	releaseRead := make(chan struct{})
+	finished := make(chan struct{})
+	pumpFinished = func(string) { close(finished) }
+	readStreamChunk = func(string) (hostReadResponse, error) {
+		<-releaseRead
 		return hostReadResponse{Payload: []byte("data: {\"code\":11128,\"msg\":\"Illegal API invocation from an unapproved channel\"}\n\n"), Done: true}, nil
 	}
-	emitStreamFrame = func(string, []byte, []usageMeasurement) error { return nil }
+
 	closed := make(chan *pluginabi.Error, 1)
 	closeHostStreamWith = func(id, message string, err error) {
 		var detail *pluginabi.Error
@@ -923,11 +1402,18 @@ func TestAMidStreamRefusalClosesWithItsStatus(t *testing.T) {
 	defer func() {
 		openHTTPStream = openUpstreamStream
 		readStreamChunk = readHostStream
-		emitStreamFrame = emitStreamChunk
+		firstFrameWindow = previous
+		pumpFinished = nil
 		closeHostStreamWith = closeStreamWithError
 	}()
 	body, _ := json.Marshal(map[string]any{"model": "glm-5.3", "messages": []map[string]any{{"role": "user", "content": "hi"}}})
 	out, err := executeStream(pluginapi.ExecutorRequest{Model: "glm-5.3", Payload: body, StorageJSON: testCredential(siteWorkBuddy)}, "cb", "stream-out", sender)
+	close(releaseRead)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream pump did not finish")
+	}
 	if err != nil || out["headers"] == nil {
 		t.Fatalf("out = %v, err = %#v", out, err)
 	}
@@ -939,7 +1425,7 @@ func TestAMidStreamRefusalClosesWithItsStatus(t *testing.T) {
 		if detail.HTTPStatus != http.StatusForbidden || detail.Code != "forbidden" {
 			t.Fatalf("detail = %d %s", detail.HTTPStatus, detail.Code)
 		}
-	case <-time.After(2 * time.Second):
+	default:
 		t.Fatal("the stream was never closed")
 	}
 }

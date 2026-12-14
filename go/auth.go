@@ -49,15 +49,16 @@ type tokenAnswer struct {
 	UID              string          `json:"uid"`
 }
 
-// merge takes a token WorkBuddy gave into a credential. A field WorkBuddy left
-// out keeps what the credential already had, so a refresh that answers only a new
-// access token does not erase the refresh token it was spent from.
+// Token expiry belongs to a specific token. A rotation without a lifetime
+// clears the stale deadline so omitted fields do not keep an obsolete one.
 func merge(c credential, got tokenAnswer) credential {
-	if v := strings.TrimSpace(got.AccessToken); v != "" {
+	if v := strings.TrimSpace(got.AccessToken); v != "" && v != c.Access {
 		c.Access = v
+		c.Expires = 0
 	}
-	if v := strings.TrimSpace(got.RefreshToken); v != "" {
+	if v := strings.TrimSpace(got.RefreshToken); v != "" && v != c.Refresh {
 		c.Refresh = v
+		c.RefreshExpires = 0
 	}
 	if v := strings.TrimSpace(got.Domain); v != "" {
 		c.Domain = v
@@ -400,28 +401,82 @@ func authFor(c credential) pluginapi.AuthData {
 	sum := sha256.Sum256([]byte(c.Site + "\x00" + c.UID))
 	id := "workbuddy-" + hex.EncodeToString(sum[:12]) + ".json"
 	label := c.label()
-	return pluginapi.AuthData{
-		Provider:         credentialProvider,
-		ID:               id,
-		FileName:         id,
-		Label:            label,
-		StorageJSON:      raw,
-		Metadata:         map[string]any{"email": label, "type": credentialProvider, "oauth_provider": c.Site},
-		NextRefreshAfter: nextRefresh(c),
+	a := pluginapi.AuthData{
+		Provider:    credentialProvider,
+		ID:          id,
+		FileName:    id,
+		Label:       label,
+		StorageJSON: raw,
+		Metadata:    map[string]any{"email": label, "type": credentialProvider, "oauth_provider": c.Site},
 	}
+	scheduleRefresh(&a, c)
+	return a
 }
 
-func nextRefresh(c credential) time.Time {
-	now := time.Now()
-	at := c.expiry()
-	if at.IsZero() {
-		return now.Add(refreshLead)
+// CPA uses NextRefreshAfter as a lower bound. After a renewal it clears
+// that bound and schedules plugin providers from their preferred interval.
+func scheduleRefresh(a *pluginapi.AuthData, c credential) {
+	scheduleRefreshAt(a, c, time.Now())
+}
+
+func scheduleRefreshAt(a *pluginapi.AuthData, c credential, now time.Time) {
+	if !c.refreshable(now) {
+		return
 	}
-	next := at.Add(-refreshLead)
-	if next.Before(now.Add(time.Minute)) {
-		return now.Add(time.Minute)
+	var refreshExpiry time.Time
+	minInterval := time.Minute
+	if c.RefreshExpires > 0 {
+		refreshExpiry = time.UnixMilli(c.RefreshExpires).UTC()
+		if remaining := refreshExpiry.Sub(now); remaining <= minInterval {
+			minInterval = remaining / 2
+			if minInterval <= 0 {
+				minInterval = time.Millisecond
+			}
+		}
 	}
-	return next
+	next := now.Add(refreshLead)
+	if expiry := c.expiry(); !expiry.IsZero() {
+		next = expiry.Add(-refreshLead)
+		if next.Before(now.Add(minInterval)) {
+			next = now.Add(minInterval)
+		}
+	}
+	if !refreshExpiry.IsZero() {
+		refreshNext := refreshExpiry.Add(-refreshLead)
+		if refreshNext.Before(now.Add(minInterval)) {
+			refreshNext = now.Add(minInterval)
+		}
+		if refreshNext.Before(next) {
+			next = refreshNext
+		}
+		if !next.Before(refreshExpiry) {
+			next = now.Add(minInterval)
+		}
+	}
+	interval := next.Sub(now)
+	if refreshExpiry.IsZero() || refreshExpiry.Sub(now) >= 2*time.Second {
+		interval = interval.Round(time.Second)
+		if minRounded := minInterval.Round(time.Second); interval < minRounded {
+			interval = minRounded
+		}
+		if interval < time.Second {
+			interval = time.Second
+		}
+		if !refreshExpiry.IsZero() && !now.Add(interval).Before(refreshExpiry) {
+			if capped := refreshExpiry.Sub(now).Truncate(time.Second); capped > time.Second && !now.Add(capped).Before(refreshExpiry) {
+				interval = capped - time.Second
+			} else if capped >= time.Second && now.Add(capped).Before(refreshExpiry) {
+				interval = capped
+			} else {
+				interval = minInterval
+			}
+		}
+	}
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	a.NextRefreshAfter = next
+	a.Attributes = map[string]string{"refresh_interval": interval.String()}
 }
 
 // refreshCredential spends the refresh token. WorkBuddy rotates it, so a
@@ -448,15 +503,15 @@ func refreshCredential(req pluginapi.AuthRefreshRequest, sender httpSender) (plu
 	metadata["oauth_provider"] = refreshed.Site
 	out = pluginapi.AuthRefreshResponse{
 		Auth: pluginapi.AuthData{
-			Provider:         credentialProvider,
-			ID:               req.AuthID,
-			Label:            refreshed.label(),
-			StorageJSON:      raw,
-			Metadata:         metadata,
-			NextRefreshAfter: nextRefresh(refreshed),
+			Provider:    credentialProvider,
+			ID:          req.AuthID,
+			Label:       refreshed.label(),
+			StorageJSON: raw,
+			Metadata:    metadata,
 		},
-		NextRefreshAfter: nextRefresh(refreshed),
 	}
+	scheduleRefresh(&out.Auth, refreshed)
+	out.NextRefreshAfter = out.Auth.NextRefreshAfter
 	return out, nil
 }
 
@@ -588,7 +643,7 @@ func parseAuth(req pluginapi.AuthParseRequest) pluginapi.AuthParseResponse {
 		StorageJSON: append([]byte(nil), req.RawJSON...),
 		Metadata:    metadata,
 	}
-	a.NextRefreshAfter = nextRefresh(c)
+	scheduleRefresh(&a, c)
 	return pluginapi.AuthParseResponse{Handled: true, Auth: a}
 }
 

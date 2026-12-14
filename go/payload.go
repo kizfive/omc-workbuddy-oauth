@@ -2,14 +2,16 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
-	"time"
+	"sync"
 )
 
 // defaultSystem is the system message WorkBuddy's own app gives a chat that
@@ -60,7 +62,7 @@ func unflagged(text string) string {
 // unflag rewords the refused lines in every message of a chat and reports whether
 // it changed anything. A system message that held nothing else is dropped, as the
 // billing header's block is.
-func unflag(messages []any) bool {
+func unflag(messages []any) ([]any, bool) {
 	changed := false
 	for i := len(messages) - 1; i >= 0; i-- {
 		m, ok := messages[i].(map[string]any)
@@ -115,7 +117,7 @@ func unflag(messages []any) bool {
 			}
 		}
 	}
-	return changed
+	return messages, changed
 }
 
 // reasoningOf is an earlier turn's thinking as a client sent it: DeepSeek-style
@@ -196,7 +198,7 @@ func namedEffort(chat map[string]any) bool {
 //   - a chat that names no reasoning level is given the model's default, unless
 //     its budget is too small to have meant to think.
 func normalizeChat(chat map[string]any, model workbuddyModel) bool {
-	changed := false
+	changed := normalizeToolChoice(chat)
 	if limit, ok := chat["max_completion_tokens"]; ok {
 		if _, present := chat["max_tokens"]; !present {
 			chat["max_tokens"] = limit
@@ -208,23 +210,36 @@ func normalizeChat(chat map[string]any, model workbuddyModel) bool {
 	if !ok || len(messages) == 0 {
 		return changed
 	}
+	key := strings.ToLower(model.Key)
+	needsCallText := key == "kimi-k3.1-pro" || strings.HasPrefix(key, "kimi-k3.1-pro-")
 	for _, raw := range messages {
-		if m, ok := raw.(map[string]any); ok && m["role"] == "developer" {
+		m, _ := raw.(map[string]any)
+		if m["role"] == "developer" {
 			m["role"] = "system"
 			changed = true
 		}
+		if needsCallText && m["role"] == "assistant" {
+			calls, _ := m["tool_calls"].([]any)
+			if len(calls) > 0 && (m["content"] == nil || m["content"] == "") {
+				m["content"] = " "
+				changed = true
+			}
+		}
 	}
-	if unflag(messages) {
-		changed = true
-	}
+	messages, reworded := unflag(messages)
+	changed = changed || reworded
 	if asReasoning(messages) {
 		changed = true
 	}
-	if first, ok := messages[0].(map[string]any); !ok || first["role"] != "system" {
-		chat["messages"] = append([]any{map[string]any{"role": "system", "content": defaultSystem}}, messages...)
-		messages = chat["messages"].([]any)
+	var first map[string]any
+	if len(messages) > 0 {
+		first, _ = messages[0].(map[string]any)
+	}
+	if first["role"] != "system" {
+		messages = append([]any{map[string]any{"role": "system", "content": defaultSystem}}, messages...)
 		changed = true
 	}
+	chat["messages"] = messages
 	if model.Default != "" && !namedEffort(chat) {
 		if limit, ok := chat["max_tokens"]; !ok || !(numberOf(limit) > 0 && numberOf(limit) <= smallBudget) {
 			chat["reasoning_effort"] = model.Default
@@ -232,6 +247,60 @@ func normalizeChat(chat map[string]any, model workbuddyModel) bool {
 		}
 	}
 	return changed
+}
+
+// normalizeToolChoice converts non-standard object forms of auto, required and
+// none into OpenAI's string form while leaving standard named-function objects
+// intact. A none choice drops tool definitions only when the message history
+// contains no tool calls or tool results, keeping tools paired with
+// tool_choice: "none" when history references tools.
+func normalizeToolChoice(chat map[string]any) bool {
+	choice, ok := chat["tool_choice"].(map[string]any)
+	name, _ := chat["tool_choice"].(string)
+	if ok {
+		name, _ = choice["type"].(string)
+		switch name {
+		case "none", "auto", "required":
+		default:
+			return false
+		}
+	}
+	if name == "none" {
+		if hasToolHistory(chat) {
+			if ok {
+				chat["tool_choice"] = "none"
+				return true
+			}
+			return false
+		}
+		delete(chat, "tool_choice")
+		delete(chat, "tools")
+		delete(chat, "functions")
+		return true
+	}
+	if ok {
+		chat["tool_choice"] = name
+	}
+	return ok
+}
+
+func hasToolHistory(chat map[string]any) bool {
+	messages, _ := chat["messages"].([]any)
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["role"] == "tool" {
+			return true
+		}
+		if m["role"] == "assistant" {
+			if calls, _ := m["tool_calls"].([]any); len(calls) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func numberOf(v any) float64 {
@@ -279,22 +348,60 @@ func userTexts(messages []any) []string {
 	return out
 }
 
-// idSalt makes the request ids unguessable: they are digests of what names a
-// conversation or a turn, and the salt says nothing of the words they were made
-// from. A new salt every process, as WorkBuddy's own ids are one run's own.
-var idSalt = func() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "workbuddy"
+// A host without a usable auth directory still gets private, process-local IDs.
+var fallbackIDKey = make([]byte, 32)
+
+func init() { rand.Read(fallbackIDKey) }
+
+var (
+	convKeyMu     sync.RWMutex
+	cachedAuthDir string
+	cachedConvKey []byte
+	loadConvKey   = loadStateKey
+)
+
+func resetConversationKeyCache() {
+	convKeyMu.Lock()
+	cachedAuthDir = ""
+	cachedConvKey = nil
+	convKeyMu.Unlock()
+}
+
+func conversationKey() []byte {
+	dir := knownAuthDir()
+	if dir == "" {
+		return fallbackIDKey
 	}
-	return hex.EncodeToString(b)
-}()
+	convKeyMu.RLock()
+	if cachedAuthDir == dir && len(cachedConvKey) > 0 {
+		key := cachedConvKey
+		convKeyMu.RUnlock()
+		return key
+	}
+	convKeyMu.RUnlock()
+
+	convKeyMu.Lock()
+	defer convKeyMu.Unlock()
+	if cachedAuthDir == dir && len(cachedConvKey) > 0 {
+		return cachedConvKey
+	}
+	key, err := loadConvKey(dir)
+	if err != nil {
+		return fallbackIDKey
+	}
+	// Domain separation keeps the login key out of the ID hashing path.
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("workbuddy/conversation-ids/v1"))
+	derived := mac.Sum(nil)
+	cachedAuthDir = dir
+	cachedConvKey = derived
+	return derived
+}
 
 // idFor is the 32 hex digits WorkBuddy's own request ids are made of, derived
 // from the kind of id and what names it.
-func idFor(kind string, parts ...string) string {
-	h := sha256.New()
-	h.Write([]byte(idSalt))
+func idFor(key []byte, kind string, parts ...string) string {
+	h := hmac.New(sha256.New, key)
 	h.Write([]byte{'|'})
 	h.Write([]byte(kind))
 	h.Write([]byte{'|'})
@@ -307,21 +414,16 @@ func idFor(kind string, parts ...string) string {
 
 // randomID is a fresh 32-hex id, the shape WorkBuddy's message ids have.
 func randomID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		// Unusable entropy still has to name a message: the digest of what this
-		// process knows and when it asked is unique enough for an id.
-		sum := sha256.Sum256([]byte(idSalt + "|" + time.Now().UTC().Format(time.RFC3339Nano)))
-		return hex.EncodeToString(sum[:])[:32]
-	}
-	return hex.EncodeToString(b)
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // scopeOf names the account a chat goes as. WorkBuddy's own client runs as one
 // account, so a conversation must not carry one account's ids under another's
 // user id.
 func scopeOf(c credential) string {
-	return c.UID + "|" + c.EnterpriseID
+	return c.Site + "|" + c.UID + "|" + c.EnterpriseID
 }
 
 // attend sets a chat's ids on its request headers: the message's, the turn's (one
@@ -331,19 +433,20 @@ func attend(headers http.Header, messages []any, session string, c credential) {
 	msg := randomID()
 	headers.Set("X-Conversation-Message-ID", msg)
 	headers.Set("X-Request-ID", msg)
+	key := conversationKey()
 	who := scopeOf(c)
+	users := userTexts(messages)
 	session = strings.TrimSpace(session)
-	if session != "" {
-		if session = session[:min(len(session), 128)]; !hasHeader(headers, "X-Conversation-ID") {
-			headers.Set("X-Conversation-ID", idFor("conversation", "account:"+who, session))
-		}
-	} else if users := userTexts(messages); len(users) > 0 && strings.TrimSpace(users[0]) != "" {
-		if !hasHeader(headers, "X-Conversation-ID") {
-			headers.Set("X-Conversation-ID", idFor("conversation", "account:"+who, users[0]))
+	if !hasHeader(headers, "X-Conversation-ID") {
+		if session != "" {
+			headers.Set("X-Conversation-ID", idFor(key, "conversation", "account:"+who, session))
+		} else if len(users) > 0 && strings.TrimSpace(users[0]) != "" {
+			headers.Set("X-Conversation-ID", idFor(key, "conversation", "account:"+who, users[0]))
 		}
 	}
-	if users := userTexts(messages); len(users) > 0 && strings.TrimSpace(users[len(users)-1]) != "" && !hasHeader(headers, "X-Conversation-Request-ID") {
-		headers.Set("X-Conversation-Request-ID", idFor("turn", "account:"+who, users[len(users)-1]))
+	// Repeated user text starts a new turn; tool results alone do not.
+	if len(users) > 0 && strings.TrimSpace(users[len(users)-1]) != "" && !hasHeader(headers, "X-Conversation-Request-ID") {
+		headers.Set("X-Conversation-Request-ID", idFor(key, "turn", "account:"+who, headers.Get("X-Conversation-ID"), strconv.Itoa(len(users)), users[len(users)-1]))
 	}
 	if !hasHeader(headers, "X-Conversation-Request-ID") {
 		headers.Set("X-Conversation-Request-ID", randomID())
@@ -360,9 +463,8 @@ func hasHeader(h http.Header, name string) bool {
 	return false
 }
 
-// sessionOf is the session name CPA passes for a request, capped as its own
-// session ids are. It never goes upstream: the conversation id derived from it
-// does.
+// sessionOf is the session name CPA passes for a request. It never goes
+// upstream: the conversation id derived from it does.
 func sessionOf(headers http.Header) string {
 	for _, name := range []string{"x-session-id", "X-Session-Id", "Session-Id"} {
 		if v := strings.TrimSpace(headers.Get(name)); v != "" {

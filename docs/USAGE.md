@@ -226,7 +226,9 @@ Refresh spends `POST /v2/plugin/auth/token/refresh` with the refresh token in
 `X-Refresh-Token`, `X-Auth-Refresh-Source: plugin`, the account's `X-Domain` and its
 enterprise headers. Concurrent refreshes for one credential share one exchange, so a
 rotating token is never spent twice. The plugin asks CPA to renew about five minutes
-before the access token ends. A refresh refused with `401` or `403` means the
+before the access token ends. It supplies both the first renewal time and a
+`refresh_interval` attribute for later renewals. Only CPA's refresh callback rotates
+the token; the executor never spends it to replay a failed request. A refresh refused with `401` or `403` means the
 credential needs a new sign-in. An existing `"type": "workbuddy"` auth file is
 recognized and republished when CPA imports it.
 
@@ -293,9 +295,10 @@ own desktop sends:
 
 The ids are derived from the chat, never from a random value per request: the
 conversation's from the client's session id (CPA's `x-session-id`) or the first user
-message, the turn's from the last user message, and they are scoped to the account,
-so one conversation does not carry one account's ids under another's user id. A
-header the caller already set is kept. A tool loop therefore stays one request in
+message, the turn's from the conversation, user turn number and last user message.
+Both are scoped to the build, user and enterprise. The plugin derives a separate
+ID key from the sign-in state key, so the IDs survive restarts with the same auth
+directory. Without that key, IDs are local to the process. A tool loop therefore stays one request in
 the account's usage detail, and the user's next message becomes the next request.
 
 WorkBuddy streams every chat, and the plugin asks WorkBuddy for the usage
@@ -313,7 +316,14 @@ An explicit zero is reported; a missing or invalid amount is omitted. The
 original response and normal token accounting are unchanged. Older CPA builds
 still serve inference but do not export this measurement.
 
-The request body is shaped for the endpoint:
+The chat request body is shaped for the endpoint:
+
+- Object-form `auto`, `required` and `none` choices become strings while
+  standard named-function objects (`{"type":"function","function":{"name":...}}`)
+  are preserved. A `none` choice removes tool definitions only when the
+  conversation history contains no tool calls or tool results; otherwise
+  `tool_choice: "none"` is kept alongside `tools`. Kimi K3.1 Pro receives a
+  space for a tool-only assistant turn that otherwise has null or empty text.
 
 - `max_completion_tokens` becomes `max_tokens`, and `developer` becomes `system`.
 - A chat that does not open with a system message is given WorkBuddy's own default
@@ -323,10 +333,8 @@ The request body is shaped for the endpoint:
 - A chat that names no reasoning level is given the model's default one, unless its
   output budget is 1024 tokens or less: such a request cannot have meant to think,
   and WorkBuddy would spend the whole budget on reasoning.
-- Identity lines WorkBuddy refuses as an "unapproved channel" (error `11128`) are
-  reworded, including Claude Code's billing header and the DeepSeek Harness opener.
-  The list is what has been met so far, not a rule; a refusal that survives it is
-  reported as a 403 with WorkBuddy's own message.
+- A `11128` refusal includes WorkBuddy's own reason and, when available, the
+  upstream request ID. See [Error handling](#error-handling).
 
 Token counting is not supported and answers `501`. WorkBuddy documents no
 token-count endpoint, and a guess would misbill clients that trust it.
@@ -381,27 +389,50 @@ message instead of performing one.
 
 ## Error handling
 
-Upstream refusals are classified by WorkBuddy's own codes and status, and the client
-sees the mapped status:
+The plugin reports each attempt to CPA. The final client response depends on
+CPA's routing policy and whether streaming output has already started.
 
-| Upstream | Client sees |
+| Upstream | Plugin reports to CPA |
 | --- | --- |
 | `401` | `401`, sign-in expired, sign in again |
 | `402` | `402`, credits are spent |
-| `403`, code `11128` (unapproved channel), `11153`, `11158` (no entitlement) | `403` with WorkBuddy's message |
+| Code `11128` with `first message is not system prompt` | `400`, code `request_scoped` |
+| Other `11128` responses, including an unapproved channel | `403`, code `forbidden` |
+| Code `11133` (invalid parameters) or `11159` (invalid thinking signature) | `400`, code `request_scoped`; no automatic replay or signature fabrication |
+| Code `11140` (account restricted) | `403`, code `restricted`, credential-scoped |
+| Code `11166` (model offline) | `400`, code `unknown_model`; hidden for this account for twelve hours, including fallback lookup |
+| `403`, code `11153`, `11158` (no entitlement) | `403` with WorkBuddy's message |
 | `429`, code `14018` | `429`, rate limited, with WorkBuddy's message including when the allowance resets |
 | `400`, code `10085` (client identity refused) | `400` with WorkBuddy's message |
 | A `400` saying `model [...] is not allowed for user type [...]` | `400`, code `unknown_model`, worded as the model not being available for the plan; the model is hidden from that credential's list for twelve hours |
 | A `400` saying `prompt is too long` | `400`, worded as the prompt being longer than the model takes |
 | Any other `4xx` | The upstream status with WorkBuddy's message and code |
-
-The `14018` refusal is model-scoped on purpose: WorkBuddy's own message says
-another model still works, so only the reporting model rests. CPA v8.0.62 and
-later keep that scope; the plugin never asks CPA to cool the whole credential.
 | `5xx` | `502` |
 | Transport failure, or an unavailable upstream stream | `503` |
 | The caller closed the request before WorkBuddy answered (`context canceled`) | `499`, code `client_closed` |
 | WorkBuddy did not answer within the host's limit (`deadline exceeded`) | `504`, code `upstream_timeout` |
+
+CPA owns account selection, retries, cooldowns and provider fallback. A
+`request_scoped` error stops the request by default, including other providers.
+A channel refusal instead follows CPA's normal `403` policy, which may cool
+that credential for the model and try another credential or provider. The
+plugin never retries the request, switches accounts or sets host routing rules.
+
+On CPA v8.1.25, operators who want fallback without cooldown for these refusals
+can use the following **CPA** rule under `oauth` (not a plugin setting; flat
+configuration files use the top-level key `oauth-request-scoped-errors`). This
+can still try other WorkBuddy credentials before reaching a backup provider.
+
+```yaml
+oauth:
+  request-scoped-errors:
+    workbuddy:
+      - status: 403
+        match: ["(11128"]
+        action: continue
+```
+
+The `14018` frequency limit applies to one model, not the whole credential.
 
 Other behaviour worth knowing:
 
@@ -412,10 +443,9 @@ Other behaviour worth knowing:
 - A streaming request is answered as soon as WorkBuddy's stream opens: the plugin
   spends at most two seconds looking for a refusal in the stream's first event, so a
   reasoning model's thinking is never spent before the client's headers go out.
-- The plugin does not retry a refusal in place. It answers with the mapped status so
-  CPA can decide whether another credential should carry the request.
-- A refusal that arrives inside an `OK` stream keeps its real status: streaming
-  requests read up to the first answer event before any chunk reaches the client.
+- Refusals are checked before protocol translation. After output has begun, the
+  plugin closes the stream with structured error details rather than sending an
+  error as content. It cannot change an HTTP status already sent to the client.
 - A stream event is forwarded as a complete `data: <json>\n\n` SSE event without
   `[DONE]`. The host's deframer normalizes same-format streams while cross-format
   translators (such as OpenAI to Anthropic) parse the `data:` prefix directly, and
@@ -448,10 +478,10 @@ Other behaviour worth knowing:
 - **`WorkBuddy refused this client's identity (10085)`:** the claimed desktop version
   is too old for what the endpoint expects. Set `app_version` and `cli_version` to
   the build WorkBuddy's update feed currently ships.
-- **`WorkBuddy refused an agent identity line in this prompt (11128)`:** the client's
-  system prompt carries a line the plugin does not know how to reword yet. Report it
-  with the offending line, and use a client whose opening the plugin already knows in
-  the meantime.
+- **`11128`:** read the upstream message. A missing initial system message is a
+  request format error. For an unapproved channel, check that the client and
+  integration are authorized by WorkBuddy. Include the request ID, when available,
+  in a support report rather than sharing the prompt or credentials.
 - **`499` with `context canceled`:** the caller stopped waiting, not WorkBuddy. The
   plugin reports it as `499` / `client_closed`, and CPA does not count it against the
   credential. Up to 0.1.2 a **streaming** request could earn this on its own: the
