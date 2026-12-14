@@ -10,7 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-var pluginVersion = "0.1.14"
+var pluginVersion = "0.1.15"
 
 type rpcAuthStart struct {
 	pluginapi.AuthLoginStartRequest
