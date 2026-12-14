@@ -42,13 +42,32 @@ type chatEnvelope struct {
 	TraceID   string `json:"request_id"`
 }
 
+func structuredErrorStatus(code string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "invalid_request_error":
+		return http.StatusBadRequest, true
+	case "authentication_error":
+		return http.StatusUnauthorized, true
+	case "permission_error":
+		return http.StatusForbidden, true
+	case "rate_limit_error":
+		return http.StatusTooManyRequests, true
+	case "overloaded_error":
+		return http.StatusServiceUnavailable, true
+	default:
+		return 0, false
+	}
+}
+
 func (c chunkMetadata) refusal() (code, message, requestID string) {
 	code, message = c.code(), c.message()
 	requestID = firstNonEmpty(c.RequestID, c.TraceID)
 	if e := c.Error; e != nil {
 		// A wrapper can carry an HTTP status or a generic error name. Prefer
-		// WorkBuddy's five-digit codes, including those inside error.code.
+		// WorkBuddy's five-digit codes, then recognized structured error types,
+		// before falling back to any other non-zero code.
 		code = ""
+		var knownType, fallback string
 		for _, candidate := range []string{(apiEnvelope{Code: e.InternalCode}).code(), e.Data.code(), e.code(), e.Type, c.code()} {
 			if candidate == "" || candidate == "0" {
 				continue
@@ -57,11 +76,19 @@ func (c chunkMetadata) refusal() (code, message, requestID string) {
 				code = candidate
 				break
 			}
-			if code == "" {
-				code = candidate
+			if knownType == "" {
+				if _, ok := structuredErrorStatus(candidate); ok {
+					knownType = candidate
+				}
+			}
+			if fallback == "" {
+				fallback = candidate
 			}
 		}
-		message = firstNonEmpty(e.message(), e.Data.message(), message)
+		if code == "" {
+			code = firstNonEmpty(knownType, fallback)
+		}
+		message = firstNonEmpty(e.Data.message(), e.message(), message)
 		requestID = firstNonEmpty(requestID, e.RequestID, e.TraceID, e.Data.RequestID, e.Data.TraceID)
 	}
 	return code, message, requestID
@@ -233,23 +260,25 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 			fmt.Sprintf("%s: %s is not available for your plan%s; the model is hidden from this credential's list", site.Name, model, who),
 			http.StatusBadRequest)
 	}
-	// A business code can override a successful HTTP stream status.
+	// A WorkBuddy business code can override the transport status; generic
+	// structured error types only recover status when upstream answered 2xx
+	// (or without an HTTP status).
 	effective := status
 	normalizedCode := strings.ToLower(strings.TrimSpace(code))
 	switch normalizedCode {
-	case "11153", "11158", "permission_error":
+	case "11153", "11158":
 		effective = http.StatusForbidden
-	case "14018", "rate_limit_error":
+	case "14018":
 		effective = http.StatusTooManyRequests
-	case "10085", "invalid_request_error":
+	case "10085":
 		effective = http.StatusBadRequest
-	case "authentication_error":
-		effective = http.StatusUnauthorized
-	case "overloaded_error":
-		effective = http.StatusServiceUnavailable
 	}
-	if effective >= 200 && effective < 300 && strings.Contains(strings.ToLower(message), "prompt is too long") {
-		effective = http.StatusBadRequest
+	if effective == 0 || (effective >= 200 && effective < 300) {
+		if mapped, ok := structuredErrorStatus(normalizedCode); ok {
+			effective = mapped
+		} else if strings.Contains(strings.ToLower(message), "prompt is too long") {
+			effective = http.StatusBadRequest
+		}
 	}
 	if effective == 0 {
 		effective = http.StatusBadGateway
@@ -280,7 +309,7 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 		if strings.Contains(strings.ToLower(message), "prompt is too long") {
 			message = "the prompt is longer than this model takes: " + message
 		}
-		if normalizedCode == "invalid_request_error" {
+		if effective == http.StatusBadRequest && normalizedCode == "invalid_request_error" {
 			return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, site.Name+": "+message, effective)
 		}
 		return pluginabi.NewError("invalid_request", site.Name+": "+message, effective)

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -257,6 +258,90 @@ func TestHostRefreshSchedule(t *testing.T) {
 	c.Refresh = ""
 	if !authFor(c).NextRefreshAfter.IsZero() {
 		t.Error("scheduled a non-renewable credential")
+	}
+}
+
+func TestScheduleRefreshRespectsRefreshExpires(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name              string
+		accessRemaining   time.Duration
+		refreshRemaining  time.Duration
+		wantInterval      time.Duration
+		wantBeforeRefresh bool
+	}{
+		{
+			name:              "refresh expires sooner than access token",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  10 * time.Minute,
+			wantInterval:      5 * time.Minute,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "refresh expires within refreshLead but above 1m floor",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  3 * time.Minute,
+			wantInterval:      time.Minute,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "refresh expires under 1m floor must stay strictly before refresh expiry",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  40 * time.Second,
+			wantInterval:      20 * time.Second,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "unknown access expiry with soon refresh expiry schedules before refresh expiry",
+			accessRemaining:   0,
+			refreshRemaining:  30 * time.Second,
+			wantInterval:      15 * time.Second,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "unknown access expiry with long refresh expiry keeps refreshLead",
+			accessRemaining:   0,
+			refreshRemaining:  24 * time.Hour,
+			wantInterval:      refreshLead,
+			wantBeforeRefresh: true,
+		},
+		{
+			name:              "sub-second refresh remaining stays strictly before refresh expiry",
+			accessRemaining:   time.Hour,
+			refreshRemaining:  500 * time.Millisecond,
+			wantInterval:      250 * time.Millisecond,
+			wantBeforeRefresh: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testAccount(t)
+			c.Refresh = "rt-live"
+			if tc.accessRemaining > 0 {
+				c.Expires = now.Add(tc.accessRemaining).UnixMilli()
+			} else {
+				c.Expires = 0
+			}
+			refreshAt := now.Add(tc.refreshRemaining)
+			c.RefreshExpires = refreshAt.UnixMilli()
+
+			var auth pluginapi.AuthData
+			scheduleRefreshAt(&auth, c, now)
+			interval, err := time.ParseDuration(auth.Attributes["refresh_interval"])
+			if err != nil {
+				t.Fatalf("invalid refresh_interval %q: %v", auth.Attributes["refresh_interval"], err)
+			}
+			if interval != tc.wantInterval {
+				t.Fatalf("refresh_interval = %v, want %v", interval, tc.wantInterval)
+			}
+			if tc.wantBeforeRefresh {
+				if !auth.NextRefreshAfter.Before(refreshAt) {
+					t.Fatalf("NextRefreshAfter %v is not before RefreshExpires %v", auth.NextRefreshAfter, refreshAt)
+				}
+				if !now.Add(interval).Before(refreshAt) {
+					t.Fatalf("now+interval %v is not before RefreshExpires %v", now.Add(interval), refreshAt)
+				}
+			}
+		})
 	}
 }
 
@@ -883,29 +968,45 @@ func TestStreamStandaloneUsageEventEmitsMeasurementOnly(t *testing.T) {
 		})
 		return nil
 	}
-	raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
-		"data: {\"type\":\"usage\",\"usage\":{\"credit\":0.03}}\n\n"
-	p := streamPump{reply: upstreamResponse{credential: testAccount(t), status: http.StatusOK}}
-	if !p.deliver(p.buffer.push([]byte(raw))) {
-		t.Fatal("deliver stopped early")
-	}
-	if len(got) != 2 {
-		t.Fatalf("emitted %d items, want 2: %+v", len(got), got)
-	}
-	if len(got[0].payload) == 0 || len(got[0].measurements) != 0 {
-		t.Fatalf("content frame = %+v", got[0])
-	}
-	if len(got[1].payload) != 0 || len(got[1].measurements) != 1 || got[1].measurements[0].Name != "credits" || *got[1].measurements[0].Value != 0.03 {
-		t.Fatalf("standalone usage frame = %+v", got[1])
+	for _, usageEvent := range []string{
+		`{"type":"usage","usage":{"credit":0.03}}`,
+		`{"type":"usage","choices":[],"usage":{"credit":0.03}}`,
+		`{"type":"usage","choices":null,"usage":{"credit":0.03}}`,
+	} {
+		got = nil
+		raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: " + usageEvent + "\n\n"
+		p := streamPump{reply: upstreamResponse{credential: testAccount(t), status: http.StatusOK}}
+		if !p.deliver(p.buffer.push([]byte(raw))) {
+			t.Fatalf("%s: deliver stopped early", usageEvent)
+		}
+		if len(got) != 2 {
+			t.Fatalf("%s: emitted %d items, want 2: %+v", usageEvent, len(got), got)
+		}
+		if len(got[0].payload) == 0 || len(got[0].measurements) != 0 {
+			t.Fatalf("%s: content frame = %+v", usageEvent, got[0])
+		}
+		if len(got[1].payload) != 0 || len(got[1].measurements) != 1 || got[1].measurements[0].Name != "credits" || *got[1].measurements[0].Value != 0.03 {
+			t.Fatalf("%s: standalone usage frame = %+v", usageEvent, got[1])
+		}
+
+		// Buffered aggregation must also preserve token usage while recording standalone credits.
+		buffered := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" +
+			"data: " + usageEvent + "\n\n"
+		payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(buffered))
+		if err != nil || credits == nil || *credits != 0.03 || !strings.Contains(string(payload), `"total_tokens":11`) {
+			t.Fatalf("%s: aggregateStream = %s, credits=%v, err=%v", usageEvent, payload, credits, err)
+		}
 	}
 
-	// Buffered aggregation must also preserve token usage while recording standalone credits.
-	buffered := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
+	// Even a non-typed trailing credit-only chunk must not clobber earlier token usage in aggregateStream.
+	bufferedUntyped := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
 		"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" +
-		"data: {\"type\":\"usage\",\"usage\":{\"credit\":0.03}}\n\n"
-	payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(buffered))
-	if err != nil || credits == nil || *credits != 0.03 || !strings.Contains(string(payload), `"total_tokens":11`) {
-		t.Fatalf("aggregateStream = %s, credits=%v, err=%v", payload, credits, err)
+		"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"credit\":0.04}}\n\n"
+	payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(bufferedUntyped))
+	if err != nil || credits == nil || *credits != 0.04 || !strings.Contains(string(payload), `"total_tokens":11`) {
+		t.Fatalf("untyped trailing credit chunk clobbered usage: %s, credits=%v, err=%v", payload, credits, err)
 	}
 }
 
@@ -1099,6 +1200,34 @@ func TestModelAvailabilityByEnterprise(t *testing.T) {
 	resetPluginState()
 	if !modelDenied(personal, "glm-5.3") || !modelDenied(team, "other-model") || !modelDenied(other, "cold-model") {
 		t.Fatal("cold-start denyModel overwrote existing persisted denials")
+	}
+}
+
+func TestConcurrentDenyModelPreservesAllPersistedEntries(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	account := testAccount(t)
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			denyModel(account, fmt.Sprintf("model-%02d", i), "free")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	// Reload from disk into clean memory and ensure no concurrent save lost an entry.
+	resetPluginState()
+	for i := range workers {
+		model := fmt.Sprintf("model-%02d", i)
+		if !modelDenied(account, model) {
+			t.Fatalf("persisted denial missing after concurrent saves: %s", model)
+		}
 	}
 }
 

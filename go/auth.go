@@ -416,20 +416,64 @@ func authFor(c credential) pluginapi.AuthData {
 // CPA uses NextRefreshAfter as a lower bound. After a renewal it clears
 // that bound and schedules plugin providers from their preferred interval.
 func scheduleRefresh(a *pluginapi.AuthData, c credential) {
-	now := time.Now()
+	scheduleRefreshAt(a, c, time.Now())
+}
+
+func scheduleRefreshAt(a *pluginapi.AuthData, c credential, now time.Time) {
 	if !c.refreshable(now) {
 		return
+	}
+	var refreshExpiry time.Time
+	minInterval := time.Minute
+	if c.RefreshExpires > 0 {
+		refreshExpiry = time.UnixMilli(c.RefreshExpires).UTC()
+		if remaining := refreshExpiry.Sub(now); remaining <= minInterval {
+			minInterval = remaining / 2
+			if minInterval <= 0 {
+				minInterval = time.Millisecond
+			}
+		}
 	}
 	next := now.Add(refreshLead)
 	if expiry := c.expiry(); !expiry.IsZero() {
 		next = expiry.Add(-refreshLead)
-		if next.Before(now.Add(time.Minute)) {
-			next = now.Add(time.Minute)
+		if next.Before(now.Add(minInterval)) {
+			next = now.Add(minInterval)
 		}
 	}
-	interval := next.Sub(now).Round(time.Second)
-	if interval < time.Minute {
-		interval = time.Minute
+	if !refreshExpiry.IsZero() {
+		refreshNext := refreshExpiry.Add(-refreshLead)
+		if refreshNext.Before(now.Add(minInterval)) {
+			refreshNext = now.Add(minInterval)
+		}
+		if refreshNext.Before(next) {
+			next = refreshNext
+		}
+		if !next.Before(refreshExpiry) {
+			next = now.Add(minInterval)
+		}
+	}
+	interval := next.Sub(now)
+	if refreshExpiry.IsZero() || refreshExpiry.Sub(now) >= 2*time.Second {
+		interval = interval.Round(time.Second)
+		if minRounded := minInterval.Round(time.Second); interval < minRounded {
+			interval = minRounded
+		}
+		if interval < time.Second {
+			interval = time.Second
+		}
+		if !refreshExpiry.IsZero() && !now.Add(interval).Before(refreshExpiry) {
+			if capped := refreshExpiry.Sub(now).Truncate(time.Second); capped > time.Second && !now.Add(capped).Before(refreshExpiry) {
+				interval = capped - time.Second
+			} else if capped >= time.Second && now.Add(capped).Before(refreshExpiry) {
+				interval = capped
+			} else {
+				interval = minInterval
+			}
+		}
+	}
+	if interval <= 0 {
+		interval = time.Millisecond
 	}
 	a.NextRefreshAfter = next
 	a.Attributes = map[string]string{"refresh_interval": interval.String()}

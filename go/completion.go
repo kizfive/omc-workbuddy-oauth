@@ -88,11 +88,20 @@ func frameOf(raw []byte) (sseFrame, bool) {
 		frame.credits = reportedCredits(meta.Usage)
 		if meta.refused() || (meta.Error != nil && meta.hasError()) {
 			frame.refusal = &meta
-		} else if strings.EqualFold(strings.TrimSpace(meta.Type), "usage") && len(bytes.TrimSpace(meta.Choices)) == 0 && !usageHasTokens(meta.Usage) {
+		} else if strings.EqualFold(strings.TrimSpace(meta.Type), "usage") && hasNoChoices(meta.Choices) && !usageHasTokens(meta.Usage) {
 			frame.measurementOnly = true
 		}
 	}
 	return frame, true
+}
+
+func hasNoChoices(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var choices []json.RawMessage
+	return json.Unmarshal(trimmed, &choices) == nil && len(choices) == 0
 }
 
 func usageHasTokens(raw json.RawMessage) bool {
@@ -195,7 +204,9 @@ func (b *completionBuilder) feed(data []byte) {
 		b.created = chunk.Created
 	}
 	if len(chunk.Usage) > 0 && string(chunk.Usage) != "null" {
-		b.usage = append(json.RawMessage(nil), chunk.Usage...)
+		if len(b.usage) == 0 || usageHasTokens(chunk.Usage) || !usageHasTokens(b.usage) {
+			b.usage = append(json.RawMessage(nil), chunk.Usage...)
+		}
 	}
 	for _, choice := range chunk.Choices {
 		if choice.Index != 0 {

@@ -227,10 +227,11 @@ func TestNestedErrorMessageTakesPrecedenceOverOuterWrapper(t *testing.T) {
 	useTestAuthDir(t, t.TempDir())
 	account := testAccount(t)
 
-	// Outer generic "Bad Request" must not mask inner 11128 payload message.
+	// Outer generic "Bad Request" (top-level or error.message) must not mask inner 11128 payload message.
 	for _, body := range []string{
 		`{"code":400,"msg":"Bad Request","error":{"internal_code":11128,"message":"first message is not system prompt","request_id":"trace-1"}}`,
 		`{"code":400,"msg":"Bad Request","error":{"data":{"code":11128,"msg":"first message is not system prompt","requestId":"trace-1"}}}`,
+		`{"code":400,"msg":"Bad Request","error":{"message":"Bad Request","data":{"code":11128,"msg":"first message is not system prompt","requestId":"trace-1"}}}`,
 	} {
 		err := upstreamResponse{credential: account, status: http.StatusBadRequest}.httpFailure([]byte(body))
 		var detail *pluginabi.Error
@@ -318,6 +319,20 @@ func TestClassifyStructuredStreamErrorsOnHTTP200(t *testing.T) {
 			wantSubstr: "upstream overloaded",
 		},
 		{
+			name:       "authentication_error beats unknown error.code on 200",
+			body:       `{"type":"error","error":{"type":"authentication_error","code":"invalid_api_key","message":"invalid api key"}}`,
+			wantStatus: http.StatusUnauthorized,
+			wantCode:   "reauth_required",
+			wantSubstr: "sign in again",
+		},
+		{
+			name:       "rate_limit_error beats unknown error.code on 200",
+			body:       `{"code":200,"msg":"OK","error":{"type":"rate_limit_error","code":"throttled","message":"too many requests"}}`,
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "rate_limited",
+			wantSubstr: "too many requests",
+		},
+		{
 			name:       "untyped prompt too long on 200",
 			body:       `{"error":{"message":"prompt is too long"}}`,
 			wantStatus: http.StatusBadRequest,
@@ -333,6 +348,61 @@ func TestClassifyStructuredStreamErrorsOnHTTP200(t *testing.T) {
 			}
 			if tc.wantSubstr != "" && !strings.Contains(detail.Message, tc.wantSubstr) {
 				t.Fatalf("message = %q, want substring %q", detail.Message, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestStructuredErrorTypeDoesNotOverrideNon2xxHTTPStatus(t *testing.T) {
+	account := testAccount(t)
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "401 with invalid_request_error stays 401 reauth_required",
+			status:     http.StatusUnauthorized,
+			body:       `{"error":{"type":"invalid_request_error","message":"invalid token"}}`,
+			wantStatus: http.StatusUnauthorized,
+			wantCode:   "reauth_required",
+		},
+		{
+			name:       "403 with invalid_request_error stays 403 forbidden",
+			status:     http.StatusForbidden,
+			body:       `{"error":{"type":"invalid_request_error","message":"forbidden"}}`,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "forbidden",
+		},
+		{
+			name:       "429 with invalid_request_error stays 429 rate_limited",
+			status:     http.StatusTooManyRequests,
+			body:       `{"error":{"type":"invalid_request_error","message":"rate limit hit"}}`,
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "rate_limited",
+		},
+		{
+			name:       "500 with invalid_request_error stays 502 upstream_error",
+			status:     http.StatusInternalServerError,
+			body:       `{"error":{"type":"invalid_request_error","message":"backend boom"}}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "upstream_error",
+		},
+		{
+			name:       "WorkBuddy 5-digit business code still overrides transport status",
+			status:     http.StatusBadRequest,
+			body:       `{"code":14018,"msg":"usage exceeds frequency limit"}`,
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "rate_limited",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := upstreamResponse{credential: account, status: tc.status}.httpFailure([]byte(tc.body))
+			var detail *pluginabi.Error
+			if !errors.As(err, &detail) || detail.HTTPStatus != tc.wantStatus || detail.Code != tc.wantCode {
+				t.Fatalf("status=%d body=%s: got %#v, want status=%d code=%s", tc.status, tc.body, err, tc.wantStatus, tc.wantCode)
 			}
 		})
 	}

@@ -92,12 +92,17 @@ func loadDenials() {
 }
 
 // saveDenials writes the refusals that are still ahead of now. The document is
-// replaced atomically so a reader never sees half a file.
+// replaced atomically so a reader never sees half a file. Snapshotting and
+// writing are serialized under denialFileMu (always outer to denialMu, matching
+// loadDenials) so concurrent saves cannot overwrite a newer snapshot with an
+// older one.
 func saveDenials() {
 	path := denialFilePath()
 	if path == "" {
 		return
 	}
+	denialFileMu.Lock()
+	defer denialFileMu.Unlock()
 	now := time.Now()
 	store := denialStore{Accounts: map[string]map[string]denialRecord{}}
 	denialMu.Lock()
@@ -121,8 +126,6 @@ func saveDenials() {
 	if err != nil {
 		return
 	}
-	denialFileMu.Lock()
-	defer denialFileMu.Unlock()
 	tmp, err := os.CreateTemp(filepath.Dir(path), denialsFileName+".*")
 	if err != nil {
 		return
